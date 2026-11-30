@@ -6,12 +6,27 @@
 <script src="/assets/app.js" defer></script>
 </head>
 <body>
-<div class="shell">
+<main id="auth-panel" class="auth-panel" hidden>
+  <h1>Sign in to CriderCloud</h1>
+  <form id="auth-form">
+    <label for="login-user">Username</label>
+    <input id="login-user" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false">
+    <label for="login-password">Password</label>
+    <input id="login-password" type="password" required autocomplete="current-password">
+    <button id="auth-submit" class="primary">Sign in</button>
+  </form>
+  <p id="auth-status" role="status"></p>
+  <p id="auth-help">New here? Open an invitation link from the owner.</p>
+</main>
+<div class="shell" id="workspace" hidden>
   <aside>
-    <header><span class="mark" aria-hidden="true">◆</span><span>CriderCloud</span></header>
-    <nav aria-label="Storage views">
+    <header><span class="mark" aria-hidden="true">◆</span><span>CriderCloud</span><button id="nav-toggle" aria-label="Navigation" aria-expanded="false"
+      aria-controls="cloud-nav">☰</button></header>
+    <nav id="cloud-nav" aria-label="CriderCloud navigation" hidden>
       <button id="files-tab" aria-current="page">My files</button>
       <button id="trash-tab">Recycle bin</button>
+      <button id="settings-tab">Settings</button>
+      <button id="logout">Sign out</button>
     </nav>
     <section class="capacity" aria-label="Storage usage">
       <strong>Storage</strong>
@@ -39,6 +54,23 @@
     <p id="empty" hidden></p>
   </main>
 </div>
+<dialog id="settings">
+  <h2>Settings</h2>
+  <p id="account-label"></p>
+  <section id="invite-settings" hidden>
+    <h3>Invite people</h3>
+    <p>Each link works once and expires after 48 hours. Invitees need access to your Tailscale network.</p>
+    <button id="new-invite" class="primary">Create sign-up link</button>
+    <div id="invite-share" hidden>
+      <label for="invite-link">Sign-up link</label>
+      <input id="invite-link" readonly>
+      <button id="copy-invite">Copy link</button>
+    </div>
+    <ul id="invites"></ul>
+  </section>
+  <p id="settings-status" role="status"></p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 <dialog id="name-dialog">
   <form id="name-form">
     <h2 id="dialog-title"></h2>

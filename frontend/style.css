@@ -36,3 +36,15 @@ dialog::backdrop{background:#0009}dialog input{width:100%;margin:.5rem 0 1rem}.d
 [hidden]{display:none!important}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(max-width:700px){.shell{display:block}aside{border:0;border-bottom:1px solid var(--line);gap:.7rem}nav{display:flex}.capacity{margin:0}main{padding:1.2rem}th,td{padding:.6rem}#search{width:100%}}
+
+[hidden] { display: none !important; }
+#nav-toggle { margin-left: auto; min-width: 44px; }
+#cloud-nav { flex-wrap: wrap; }
+.auth-panel { max-width: 30rem; margin: 8vh auto; padding: 1.5rem; }
+#auth-form, #invite-share { display: grid; gap: .65rem; }
+#auth-submit { margin-top: .6rem; }
+#settings { width: min(32rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto; }
+#invite-share { margin: 1rem 0; }
+#invite-link { width: 100%; }
+#invites { padding-inline-start: 1.25rem; }
+#invites li { margin-bottom: .5rem; }

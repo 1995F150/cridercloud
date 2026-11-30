@@ -1,22 +1,21 @@
 # CriderCloud
 
-CriderCloud is a single-owner file workspace. The browser UI and authenticated API are served by the same local Python process. SQLite stores metadata and the filesystem stores bytes. The browser uses relative URLs and assets bundled in the application.
+CriderCloud stores files and metadata on the private server. Open the configured Tailscale HTTPS address and sign in as `owner` with the existing owner password. From the hamburger menu, open Settings and choose Create sign-up link. Copy the link and send it to someone with authorized tailnet access. Each link allows one account registration and expires after 48 hours. The owner can revoke unused links.
 
-## Private deployment on pve
+Each user gets a private 10 GB quota in decimal units, including the recycle bin. The site has a configurable 40 GB combined cap, a 12 GB free disk reserve, and a 1 GB raw upload limit. Legacy multipart requests are limited to 1 MB to keep request data from spooling to disk. Up to four concurrent uploads reserve capacity transactionally. Server capacity may reduce available space below an account's allocation.
 
-Defaults use decimal units. The quota is 10 GB (10,000,000,000 bytes) and uploads are capped at 1 GB (1,000,000,000 bytes). Files in the recycle bin count until explicitly purged. A separate 12 GB disk reserve protects other services. Up to four simultaneous uploads can reserve quota, each in a SQLite write transaction. The browser uploads a bounded stream. Original multipart clients are supported and reserve a conservative allowance for framing and spooling. Recycle bin contents can be restored, or permanently deleted after confirmation.
+File contents are encrypted on disk with chunk-authenticated AES-256-GCM. Existing file objects are assigned to the owner and migrated by verifying a decrypted SHA-256 before atomic replacement. Files are decrypted on authorized downloads. SQLite metadata, including filenames and user names, is protected by filesystem permissions. Passwords created through sign-up are salted and hashed using scrypt. The existing owner password file remains protected by root filesystem permissions. HTTPS is required for browser sessions. The server can decrypt stored files, and historical plaintext copies in independent backups or disk snapshots are outside this migration.
 
-1. Provision a dedicated non-login system account called `cridercloud`. Put the validated commit under `/opt/cridercloud/app`. Create a separate virtual environment at `/opt/cridercloud/venv` and install `requirements.lock`.
-2. Create `/etc/cridercloud` mode 0700, install the example environment file at `service.env` mode 0600, and provision a random owner password of 20 or more characters at `owner-password` mode 0600. Keep these files outside Git. The login username is `owner`.
-3. Install `deploy/cridercloud.service`, verify port 18194 is available on loopback, and enable and start the unit. Its state directory is `/var/lib/cridercloud` with `metadata.sqlite3` and the `objects` directory. Use one worker process per shared state directory. The service automatically recovers unfinished uploads or purges on restart.
-4. Verify the local API before attaching it to Tailscale. Check existing active routes and choose an unused HTTPS port. On the audited pve configuration, run `tailscale serve --bg --https=11443 http://127.0.0.1:18194`. Use Serve only. Check the effective port ACL and access from a second authorized device.
+## Deployment and maintenance
 
-To obtain the initial password locally, an authorized administrator can run `sudo cat /etc/cridercloud/owner-password` in their own pve terminal. A private password manager can store it. Rotate by replacing the protected file and restarting only CriderCloud.
+1. Provision a dedicated system account named `cridercloud`. Install the validated source under `/opt/cridercloud/app` and the packages from `requirements.lock` in `/opt/cridercloud/venv`.
+2. Store the existing owner password in root-only `/etc/cridercloud/owner-password`. For a new installation, create an owner password of at least 20 characters.
+3. Provision a 32-byte random storage key once as root with `(umask 077; set -C; head -c 32 /dev/urandom > /etc/cridercloud/storage-key)`. Save a protected backup of the key separately. Restoring file contents requires this key. Avoid regenerating it on an existing store.
+4. Install `deploy/cridercloud.service` and use `deploy/service.env.example` as the basis for `/etc/cridercloud/service.env`. The service uses systemd credentials and listens on loopback. Run `systemctl daemon-reload` and `systemctl enable --now cridercloud`.
+5. Confirm the dedicated HTTPS port is free in `tailscale serve status` before adding a private route with `tailscale serve --bg --https=11443 http://127.0.0.1:18194`. Access requires tailnet authorization and application sign-in. For a LAN-only installation, provide a separate trusted HTTPS ingress before accepting credentials.
 
-Diagnostics use `systemctl status cridercloud` and `journalctl -u cridercloud`. For a consistent filesystem backup, stop only CriderCloud, snapshot/copy its private state and protected config to an authorized backup location, then start it again. Keep access private and verify a restore separately. Roll back ingress with `tailscale serve --https=11443 off`; roll back app deployment by stopping/disabling only `cridercloud.service` and retaining the data directory. Never reset all Serve routes for this deployment.
+For diagnostics use `systemctl status cridercloud` and `journalctl -u cridercloud`. For a consistent backup, stop only CriderCloud, copy its private state and protected configuration to a restricted backup location, and start it again. Verify restores in a separate location. For emergency rollback, disable only `cridercloud.service` and retain the state and key, then deploy an encryption-compatible build. A pre-encryption build requires a separately restored or decrypted dataset. To roll back just the CriderCloud HTTPS route, use `tailscale serve --https=11443 off`.
 
-## Development verification
+## Validation
 
-In an isolated venv, install `requirements-test.txt` and run `python -B -m unittest discover -s tests -v` plus `node --check frontend/app.js`. The test quota is intentionally small so quota and concurrency checks do not fill the host disk. Production settings are read from the service configuration.
-
-CriderCloud currently supports a single authenticated owner and has no file sharing, client synchronization, external storage, or code execution. Backups are operator-managed.
+In an isolated virtual environment, install `requirements-test.txt`, then run `python -B -m unittest discover -s tests -v` and `node --check frontend/app.js`.

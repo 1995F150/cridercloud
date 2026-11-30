@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 
+KEY=b"k"*32
 AUTH=("owner","fixture-password-long-enough")
 WRITE={"X-CriderCloud":"upload"}
 class CloudTests(unittest.TestCase):
@@ -17,16 +18,16 @@ class CloudTests(unittest.TestCase):
         temp=TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root=Path(temp.name)
-        self.app=create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=0)
+        self.app=create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=0,key=KEY,legacy_basic=True)
         self.client=TestClient(self.app)
     def put(self,target, name,data,**params):
         return target.post("/api/files",params={"name":name,**params},content=data,auth=AUTH,headers=WRITE)
 
     def test_auth_required_for_every_route_and_write_header(self):
         with self.client as c:
-            for path in ("/","/api/storage","/api/files","/assets/app.js"):
+            for path in ("/api/storage","/api/files"):
                 self.assertEqual(c.get(path).status_code,401)
-            self.assertEqual(c.get("/",auth=("owner","wrong")).status_code,401)
+            self.assertEqual(c.get("/api/files",auth=("owner","wrong")).status_code,401)
             self.assertEqual(c.get("/",auth=AUTH).status_code,200)
             self.assertEqual(c.post("/api/files?name=bad",content=b"x",auth=AUTH).status_code,403)
 
@@ -36,14 +37,14 @@ class CloudTests(unittest.TestCase):
             result=self.put(c,"Notes.txt",b"actual bytes",parent=folder)
             self.assertEqual(result.status_code,201)
             item=result.json()["id"]
-            self.assertEqual((self.root/"objects"/item).read_bytes(),b"actual bytes")
+            self.assertNotIn(b"actual bytes",(self.root/"objects"/item).read_bytes())
             self.assertEqual(c.patch("/api/files/"+item,json={"name":"Updated.txt"},auth=AUTH,headers=WRITE).status_code,200)
             self.assertEqual(c.get("/api/files?q=updated",auth=AUTH).json()[0]["id"],item)
             self.assertEqual(c.get("/api/files/"+item,auth=AUTH).content,b"actual bytes")
             self.assertEqual(c.delete("/api/files/"+folder,auth=AUTH,headers=WRITE).status_code,200)
             self.assertEqual(c.get("/api/files/"+item,auth=AUTH).status_code,404)
             self.assertEqual(c.get("/api/storage",auth=AUTH).json()["trash"],12)
-        with TestClient(create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=0)) as c:
+        with TestClient(create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=0,key=KEY,legacy_basic=True)) as c:
             self.assertEqual(c.get("/api/files?trash=true",auth=AUTH).json()[0]["id"],folder)
             self.assertEqual(c.post(f"/api/trash/{folder}/restore",auth=AUTH,headers=WRITE).status_code,200)
             self.assertEqual(c.get("/api/files/"+item,auth=AUTH).content,b"actual bytes")
@@ -102,6 +103,61 @@ class CloudTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_disk_headroom(self):
-        app=create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=10**18)
+        app=create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=10**18,key=KEY,legacy_basic=True)
         with TestClient(app) as c:
             self.assertEqual(self.put(c,"not-enough-space",b"x").status_code,507)
+
+    def test_invite_isolation_and_persistent_login(self):
+        password="A sufficiently long test password"
+        owner_app=create_app(self.root,AUTH[1],quota=1200,limit=800,reserve=0,key=KEY)
+        with TestClient(owner_app,base_url="https://test") as owner:
+            self.assertEqual(owner.get("/api/files",auth=AUTH).status_code,401)
+            self.assertEqual(owner.post("/api/auth/login",json=dict(zip(("username","password"),AUTH)),headers=WRITE).status_code,200)
+            item=owner.post("/api/files?name=family.jpg",content=b"p"*800,headers=WRITE).json()["id"]
+            folder=owner.post("/api/folders",json={"name":"private"},headers=WRITE).json()["id"]
+            invite=owner.post("/api/invites",headers=WRITE).json()["token"]
+            signup={"username":"guest1","password":password,"invite":invite}
+            owner_cookie=owner.cookies.get("cridercloud_session")
+            owner.cookies.clear()
+            self.assertEqual(owner.post("/api/auth/signup",json=signup,headers=WRITE).status_code,200)
+            self.assertEqual(owner.post("/api/auth/signup",json={**signup,"username":"guest2"},headers=WRITE).status_code,403)
+            self.assertEqual(owner.get("/api/invites").status_code,403)
+            self.assertEqual(owner.get("/api/files?q=family").json(),[])
+            self.assertEqual(owner.get("/api/files/"+item).status_code,404)
+            self.assertEqual(owner.patch("/api/files/"+item,json={"name":"stolen"},headers=WRITE).status_code,404)
+            self.assertEqual(owner.post("/api/files?name=x&parent="+folder,content=b"x",headers=WRITE).status_code,404)
+            self.assertEqual(owner.get("/api/storage").json()["remaining"],1200)
+            self.assertEqual(owner.post("/api/files?name=guest.txt",content=b"g"*800,headers=WRITE).status_code,201)
+            self.assertEqual(owner.post("/api/auth/logout",headers=WRITE).status_code,200)
+            self.assertEqual(owner.get("/api/files").status_code,401)
+            owner.cookies.set("cridercloud_session",owner_cookie)
+            pending=owner.post("/api/invites",headers=WRITE).json()["token"]
+            invite_id=owner.get("/api/invites").json()[0]["id"]
+            self.assertEqual(owner.delete("/api/invites/"+invite_id,headers=WRITE).status_code,200)
+            self.assertEqual(owner.post("/api/auth/signup",json={**signup,"invite":pending},headers=WRITE).status_code,403)
+        with TestClient(owner_app,base_url="https://test") as guest:
+            self.assertEqual(guest.post("/api/auth/login",json={"username":"guest1","password":password},headers=WRITE).status_code,200)
+            self.assertEqual([row["name"] for row in guest.get("/api/files").json()],["guest.txt"])
+
+    def test_encryption_integrity(self):
+        from io import BytesIO
+        from cryptography.exceptions import InvalidTag
+        from backend.crypto import EncryptedWriter, plaintext
+        stream=BytesIO()
+        token="c"*32
+        writer=EncryptedWriter(stream,KEY,token)
+        content=b"photo" * 250000
+        writer.write(content)
+        writer.finish()
+        data=stream.getvalue()
+        self.assertEqual(b"".join(plaintext(BytesIO(data),KEY,token,len(content))),content)
+        tampered=bytearray(data)
+        tampered[-1]^=1
+        with self.assertRaises(InvalidTag):
+            b"".join(plaintext(BytesIO(tampered),KEY,token,len(content)))
+        wrong_key=create_app(self.root,AUTH[1],key=b"x"*32)
+        with self.client:
+            pass
+        with self.assertRaisesRegex(RuntimeError,"does not match"):
+            with TestClient(wrong_key):
+                pass

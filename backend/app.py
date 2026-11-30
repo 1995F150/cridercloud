@@ -1,7 +1,14 @@
-"""Private single-owner cloud. All writes stay on the local filesystem."""
+"""Private multi-account cloud with locally encrypted file objects."""
 from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
+import threading
+from urllib.parse import quote
+from time import time
+
+from . import accounts
+from .crypto import EncryptedWriter, encrypted_size, plaintext
 import os
 from pathlib import Path
 import re
@@ -11,7 +18,7 @@ import sqlite3
 import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import UploadFile
@@ -46,19 +53,50 @@ class Named(BaseModel):
 class Folder(Named):
     parent: str | None = None
 
-def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserve=12_000_000_000):
-    if len(password) < 20 or not 0 < limit <= quota or reserve < 0:
+class Login(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    username: str
+    password: str
+
+class Signup(Login):
+    invite: str
+
+def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
+               reserve=12_000_000_000, *, key, total_cap=40_000_000_000, legacy_basic=False):
+    if len(password) < 20 or not 0 < limit <= quota or reserve < 0 or len(key)!=32 or total_cap<quota:
         raise RuntimeError("Invalid CriderCloud settings")
     root = Path(root).resolve()
     blobs = root / "objects"
     blobs.mkdir(mode=0o700, parents=True, exist_ok=True)
-    security = HTTPBasic()
+    security = HTTPBasic(auto_error=False)
+    password_slots = threading.BoundedSemaphore(2)
+    auth_lock = threading.Lock()
+    attempts = []
 
-    def authorize(credentials: HTTPBasicCredentials = Depends(security)):
-        valid_user = secrets.compare_digest(credentials.username.encode(), b"owner")
-        valid_password = secrets.compare_digest(credentials.password.encode(), password.encode())
-        if not (valid_user and valid_password):
-            error(401, "Unauthorized")
+    def auth_budget():
+        with auth_lock:
+            cutoff = time()-60
+            attempts[:] = [stamp for stamp in attempts if stamp > cutoff]
+            if len(attempts)>=20:
+                error(429,"Too many sign-in attempts. Try again in one minute.")
+            attempts.append(time())
+        if not password_slots.acquire(blocking=False):
+            error(429,"Sign-in is busy. Try again shortly.")
+
+    def authorize(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
+        token = request.cookies.get("cridercloud_session")
+        if token:
+            with database() as db:
+                row = db.execute("SELECT username FROM sessions WHERE token_hash=? AND expires>?",
+                                 (accounts.digest(token),int(time()))).fetchone()
+            if row:
+                return row["username"]
+            error(401,"Sign in required")
+        if legacy_basic and credentials and credentials.username=="owner" and secrets.compare_digest(
+                credentials.password.encode(), password.encode()):
+            return "owner"
+        error(401,"Sign in required")
+
     def browser_write(request: Request):
         if request.headers.get("X-CriderCloud") != "upload":
             error(403, "Missing write header")
@@ -88,16 +126,27 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
             with database(True) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL)")
                 columns = {row[1] for row in db.execute("PRAGMA table_info(files)")}
-                for key, definition in {
+                for column, definition in {
                     "parent":"TEXT", "kind":"TEXT NOT NULL DEFAULT 'file'",
                     "modified":"TEXT", "deleted":"TEXT", "trash_root":"TEXT",
+                    "owner":"TEXT NOT NULL DEFAULT 'owner'", "encrypted":"INTEGER NOT NULL DEFAULT 0",
                 }.items():
-                    if key not in columns:
-                        db.execute(f"ALTER TABLE files ADD COLUMN {key} {definition}")
+                    if column not in columns:
+                        db.execute(f"ALTER TABLE files ADD COLUMN {column} {definition}")
                 db.execute("UPDATE files SET modified=? WHERE modified IS NULL",(now(),))
                 db.execute("CREATE INDEX IF NOT EXISTS files_parent ON files(parent,deleted,name)")
                 db.execute("CREATE INDEX IF NOT EXISTS files_trash ON files(trash_root)")
                 db.execute("CREATE TABLE IF NOT EXISTS reservations(id TEXT PRIMARY KEY, bytes INTEGER, disk_bytes INTEGER)")
+                if "owner" not in {row[1] for row in db.execute("PRAGMA table_info(reservations)")}:
+                    db.execute("ALTER TABLE reservations ADD COLUMN owner TEXT NOT NULL DEFAULT 'owner'")
+                db.execute("CREATE TABLE IF NOT EXISTS storage_identity (id INTEGER PRIMARY KEY CHECK(id=1), key_check TEXT NOT NULL)")
+                key_check = hashlib.sha256(b"CriderCloud storage key v1"+key).hexdigest()
+                db.execute("INSERT OR IGNORE INTO storage_identity VALUES(1,?)",(key_check,))
+                if not secrets.compare_digest(db.execute("SELECT key_check FROM storage_identity WHERE id=1").fetchone()[0],key_check):
+                    raise RuntimeError("Storage encryption key does not match this database")
+                for statement in accounts.SCHEMA:
+                    db.execute(statement)
+                db.execute("CREATE INDEX IF NOT EXISTS files_owner_parent ON files(owner,parent,deleted)")
                 for row in db.execute("SELECT id FROM reservations"):
                     token = row["id"]
                     if ID.fullmatch(token):
@@ -114,14 +163,47 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
                     else:
                         part.unlink()
                 sync_objects()
+            with database() as db:
+                legacy = db.execute("SELECT id,size FROM files WHERE kind='file' AND encrypted=0").fetchall()
+            for row in legacy:
+                token, size = identifier(row["id"]), row["size"]
+                target = blobs / token
+                temporary = blobs / (token+".encrypt")
+                temporary.unlink(missing_ok=True)
+                if target.stat().st_size == encrypted_size(size):
+                    with target.open("rb") as stream:
+                        for _ in plaintext(stream,key,token,size):
+                            pass
+                else:
+                    if target.stat().st_size != size or shutil.disk_usage(root).free-encrypted_size(size)<reserve:
+                        raise RuntimeError("Legacy object size mismatch or insufficient migration headroom")
+                    original = hashlib.sha256()
+                    with target.open("rb") as stream, temporary.open("xb") as destination:
+                        writer = EncryptedWriter(destination,key,token)
+                        while chunk := stream.read(CHUNK):
+                            original.update(chunk)
+                            writer.write(chunk)
+                        writer.finish()
+                        destination.flush()
+                        os.fsync(destination.fileno())
+                    verified = hashlib.sha256()
+                    with temporary.open("rb") as stream:
+                        for chunk in plaintext(stream,key,token,size):
+                            verified.update(chunk)
+                    if original.digest()!=verified.digest():
+                        raise RuntimeError("Encrypted migration verification failed")
+                    temporary.replace(target)
+                    sync_objects()
+                with database(True) as db:
+                    db.execute("UPDATE files SET encrypted=1 WHERE id=?",(token,))
             yield
 
-    app = FastAPI(dependencies=[Depends(authorize)], lifespan=lifespan,
+    app = FastAPI(lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
     async def headers(request, call_next):
-        if request.method == "PATCH" or (request.method == "POST" and request.url.path == "/api/folders"):
+        if request.method == "PATCH" or (request.method == "POST" and request.url.path in {"/api/folders","/api/auth/login","/api/auth/signup"}):
             payload=bytearray()
             async for chunk in request.stream():
                 if len(payload)+len(chunk)>4096:
@@ -137,26 +219,121 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
             "default-src 'none'; script-src 'self'; style-src 'self'; "
             "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )
-        if response.status_code == 401:
-            response.headers["WWW-Authenticate"] = 'Basic realm="CriderCloud"'
         return response
 
-    def parent_ok(db, parent):
+    def parent_ok(db, parent, owner):
         if parent is not None and not db.execute(
-            "SELECT 1 FROM files WHERE id=? AND kind='folder' AND deleted IS NULL",(identifier(parent),)
+            "SELECT 1 FROM files WHERE id=? AND owner=? AND kind='folder' AND deleted IS NULL",(identifier(parent),owner)
         ).fetchone():
             error(404, "Folder not found")
 
-    def active(db, ident):
-        row = db.execute("SELECT * FROM files WHERE id=? AND deleted IS NULL",(identifier(ident),)).fetchone()
+    def active(db, ident, owner):
+        row = db.execute("SELECT * FROM files WHERE id=? AND owner=? AND deleted IS NULL",(identifier(ident),owner)).fetchone()
         if not row:
             error(404, "File or folder not found")
         return row
 
-    def stats(db):
-        used,trash = db.execute("SELECT coalesce(sum(size),0),coalesce(sum(size) FILTER(WHERE deleted IS NOT NULL),0) FROM files").fetchone()
-        reserved = db.execute("SELECT coalesce(sum(bytes),0) FROM reservations").fetchone()[0]
-        return {"used":used,"trash":trash,"reserved":reserved,"remaining":max(0,quota-used-reserved),"total":quota,"max_file":limit}
+    def stats(db, owner):
+        used,trash = db.execute("""SELECT coalesce(sum(size),0),
+            coalesce(sum(size) FILTER(WHERE deleted IS NOT NULL),0) FROM files WHERE owner=?""",(owner,)).fetchone()
+        reserved = db.execute("SELECT coalesce(sum(bytes),0) FROM reservations WHERE owner=?",(owner,)).fetchone()[0]
+        charged = db.execute("""SELECT (SELECT coalesce(sum(size),0) FROM files)
+            + (SELECT coalesce(sum(bytes),0) FROM reservations)""").fetchone()[0]
+        return {"used":used,"trash":trash,"reserved":reserved,
+                "remaining":max(0,min(quota-used-reserved,total_cap-charged)),"total":quota,"max_file":limit}
+
+    def signed_in(user, token):
+        response = JSONResponse({"username":user,"can_invite":user=="owner"})
+        response.set_cookie("cridercloud_session",token,max_age=accounts.SESSION_AGE,
+                            secure=True,httponly=True,samesite="strict")
+        return response
+
+    @app.get("/api/auth/me")
+    def me(owner: str = Depends(authorize)):
+        return {"username":owner,"can_invite":owner=="owner"}
+
+    @app.post("/api/auth/login",dependencies=[Depends(browser_write)])
+    def login(form: Login):
+        auth_budget()
+        try:
+            try:
+                user = accounts.username(form.username)
+            except ValueError:
+                error(401,"Invalid username or password")
+            with database() as db:
+                row = db.execute("SELECT * FROM accounts WHERE username=?",(user,)).fetchone()
+            valid = (secrets.compare_digest(form.password.encode(),password.encode())
+                     if user=="owner" else accounts.verify(row,form.password))
+            if not valid:
+                error(401,"Invalid username or password")
+            with database(True) as db:
+                return signed_in(user,accounts.session(db,user))
+        finally:
+            password_slots.release()
+
+    @app.post("/api/auth/signup",dependencies=[Depends(browser_write)])
+    def signup(form: Signup):
+        digest = accounts.digest(form.invite)
+        def available(db):
+            return db.execute("""SELECT id FROM invites WHERE token_hash=? AND used_by IS NULL
+                AND revoked=0 AND expires>?""",(digest,int(time()))).fetchone()
+        with database() as db:
+            if not available(db):
+                error(403,"Invitation is invalid, expired, or already used")
+        auth_budget()
+        try:
+            try:
+                user = accounts.username(form.username)
+                salt, hashed = accounts.fresh_password(form.password)
+            except ValueError as exc:
+                error(400,str(exc))
+            with database(True) as db:
+                if not available(db):
+                    error(403,"Invitation is invalid, expired, or already used")
+                if user=="owner" or db.execute("SELECT 1 FROM accounts WHERE username=?",(user,)).fetchone():
+                    error(409,"Username is unavailable")
+                db.execute("INSERT INTO accounts VALUES(?,?,?,?)",(user,salt,hashed,int(time())))
+                db.execute("UPDATE invites SET used_by=? WHERE token_hash=?",(user,digest))
+                return signed_in(user,accounts.session(db,user))
+        finally:
+            password_slots.release()
+
+    @app.post("/api/auth/logout",dependencies=[Depends(browser_write)])
+    def logout(request: Request):
+        token = request.cookies.get("cridercloud_session")
+        if token:
+            with database(True) as db:
+                db.execute("DELETE FROM sessions WHERE token_hash=?",(accounts.digest(token),))
+        response = JSONResponse({"signed_out":True})
+        response.delete_cookie("cridercloud_session",secure=True,httponly=True,samesite="strict")
+        return response
+
+    def admin(owner: str = Depends(authorize)):
+        if owner!="owner":
+            error(403,"Owner access required")
+
+    @app.get("/api/invites", dependencies=[Depends(admin)])
+    def invitations():
+        with database() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id,expires,used_by,revoked FROM invites ORDER BY rowid DESC LIMIT 100")]
+
+    @app.post("/api/invites",status_code=201,dependencies=[Depends(admin),Depends(browser_write)])
+    def invite():
+        token, ident = secrets.token_urlsafe(32),uuid.uuid4().hex
+        with database(True) as db:
+            expiry = int(time())+accounts.INVITE_AGE
+            db.execute("INSERT INTO invites(id,token_hash,expires) VALUES(?,?,?)",
+                       (ident,accounts.digest(token),expiry))
+        return {"token":token,"expires":expiry}
+
+    @app.delete("/api/invites/{ident}",dependencies=[Depends(admin),Depends(browser_write)])
+    def revoke(ident: str):
+        with database(True) as db:
+            if not db.execute("UPDATE invites SET revoked=1 WHERE id=? AND used_by IS NULL",
+                              (identifier(ident),)).rowcount:
+                error(404,"Unused invitation not found")
+        return {"revoked":True}
 
     @app.get("/")
     def home():
@@ -171,12 +348,12 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
         return FileResponse(ASSETS/"style.css",media_type="text/css")
 
     @app.get("/api/storage")
-    def storage():
+    def storage(owner: str = Depends(authorize)):
         with database() as db:
-            return stats(db)
+            return stats(db,owner)
 
     @app.get("/api/files")
-    def listing(parent: str | None = None, q: str = "", trash: bool = False):
+    def listing(parent: str | None = None, q: str = "", trash: bool = False, owner: str = Depends(authorize)):
         if len(q)>255:
             error(400,"Search too long")
         with database() as db:
@@ -185,57 +362,60 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
             elif q:
                 clause,args="deleted IS NULL AND instr(lower(name), lower(?))>0",(q,)
             else:
-                parent_ok(db,parent)
+                parent_ok(db,parent,owner)
                 clause,args="parent IS ? AND deleted IS NULL",(parent,)
             return [dict(row) for row in db.execute(
-                f"SELECT * FROM files WHERE {clause} ORDER BY kind DESC,name COLLATE NOCASE,id",args)]
+                f"SELECT * FROM files WHERE owner=? AND {clause} ORDER BY kind DESC,name COLLATE NOCASE,id",(owner,*args))]
 
     @app.post("/api/folders",status_code=201,dependencies=[Depends(browser_write)])
-    def mkdir(folder: Folder):
+    def mkdir(folder: Folder, owner: str = Depends(authorize)):
         name = filename(folder.name)
         ident = uuid.uuid4().hex
         with database(True) as db:
-            parent_ok(db,folder.parent)
-            db.execute("INSERT INTO files(id,name,size,parent,kind,modified) VALUES(?,?,0,?,'folder',?)",
-                       (ident,name,folder.parent,now()))
+            parent_ok(db,folder.parent,owner)
+            db.execute("INSERT INTO files(id,name,size,parent,kind,modified,owner) VALUES(?,?,0,?,'folder',?,?)",
+                       (ident,name,folder.parent,now(),owner))
         return {"id":ident,"name":name,"kind":"folder","size":0}
 
     @app.post("/api/files",status_code=201,dependencies=[Depends(browser_write)])
-    async def upload(request: Request, parent: str | None = None, name: str | None = None):
+    async def upload(request: Request, parent: str | None = None, name: str | None = None, owner: str = Depends(authorize)):
         multipart = request.headers.get("content-type","").split(";")[0].lower()=="multipart/form-data"
         raw_length = request.headers.get("content-length","")
         if not re.fullmatch(r"[0-9]{1,12}",raw_length):
             error(411,"Content-Length is required")
         length = int(raw_length)
+        if multipart and length > CHUNK:
+            error(413,"Use raw uploads for files over 1 MB")
         if length > limit + (OVERHEAD if multipart else 0):
             error(413,"File too large")
         if not multipart:
             name=filename(name if name is not None else "")
         charge = min(length,limit) if multipart else length
-        disk_charge = length + charge if multipart else length
+        disk_charge = encrypted_size(charge)
         ident=uuid.uuid4().hex
         temporary=blobs/(ident+".part")
         target=blobs/ident
         with database(True) as db:
-            parent_ok(db,parent)
+            parent_ok(db,parent,owner)
             active_uploads,reserved_disk=db.execute("SELECT count(*),coalesce(sum(disk_bytes),0) FROM reservations").fetchone()
             if active_uploads>=MAX_ACTIVE:
                 error(429,"Too many concurrent uploads")
-            if charge > stats(db)["remaining"]:
+            if charge > stats(db,owner)["remaining"]:
                 error(413,"Storage quota exceeded")
             if shutil.disk_usage(root).free - reserved_disk - disk_charge < reserve:
                 error(507,"Server free-space reserve would be crossed")
-            db.execute("INSERT INTO reservations VALUES(?,?,?)",(ident,charge,disk_charge))
+            db.execute("INSERT INTO reservations(id,bytes,disk_bytes,owner) VALUES(?,?,?,?)",(ident,charge,disk_charge,owner))
         try:
             size=0
             with temporary.open("xb") as output:
+                writer = EncryptedWriter(output,key,ident)
                 async def consume(chunks):
                     nonlocal size
                     async for chunk in chunks:
                         size+=len(chunk)
                         if size>limit or size>charge:
                             error(413,"File too large")
-                        output.write(chunk)
+                        writer.write(chunk)
                 if multipart:
                     async def bounded_body():
                         received=0
@@ -266,14 +446,15 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
                     await consume(request.stream())
                     if size!=length:
                         error(400,"Upload length mismatch")
+                writer.finish()
                 output.flush()
                 os.fsync(output.fileno())
             with database(True) as db:
-                parent_ok(db,parent)
+                parent_ok(db,parent,owner)
                 temporary.replace(target)
                 sync_objects()
-                db.execute("INSERT INTO files(id,name,size,parent,kind,modified) VALUES(?,?,?,?,'file',?)",
-                           (ident,name,size,parent,now()))
+                db.execute("INSERT INTO files(id,name,size,parent,kind,modified,owner,encrypted) VALUES(?,?,?,?,'file',?,?,1)",
+                           (ident,name,size,parent,now(),owner))
                 db.execute("DELETE FROM reservations WHERE id=?",(ident,))
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -285,58 +466,64 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000, reserv
         return {"id":ident,"name":name,"size":size}
 
     @app.get("/api/files/{ident}")
-    def download(ident: str):
+    def download(ident: str, owner: str = Depends(authorize)):
         with database() as db:
-            row=active(db,ident)
+            row=active(db,ident,owner)
             if row["kind"]!="file" or not (blobs/ident).is_file():
                 error(404,"File not found")
-            return FileResponse(blobs/ident,filename=row["name"],media_type="application/octet-stream")
+            def contents():
+                with (blobs/ident).open("rb") as stream:
+                    yield from plaintext(stream,key,ident,row["size"])
+            return StreamingResponse(contents(),media_type="application/octet-stream",headers={
+                "Content-Length":str(row["size"]),
+                "Content-Disposition":"attachment; filename*=UTF-8''"+quote(row["name"],safe=""),
+            })
 
     @app.patch("/api/files/{ident}",dependencies=[Depends(browser_write)])
-    def rename(ident: str,item: Named):
+    def rename(ident: str,item: Named,owner: str = Depends(authorize)):
         name=filename(item.name)
         with database(True) as db:
-            active(db,ident)
+            active(db,ident,owner)
             db.execute("UPDATE files SET name=?,modified=? WHERE id=?",(name,now(),ident))
         return {"id":ident,"name":name}
 
     @app.delete("/api/files/{ident}",dependencies=[Depends(browser_write)])
-    def trash_item(ident: str):
+    def trash_item(ident: str,owner: str = Depends(authorize)):
         with database(True) as db:
-            active(db,ident)
+            active(db,ident,owner)
             db.execute("""WITH RECURSIVE descendants(id) AS (
                 SELECT ? UNION ALL SELECT f.id FROM files f JOIN descendants d ON f.parent=d.id
-                WHERE f.deleted IS NULL
+                WHERE f.deleted IS NULL AND f.owner=?
             ) UPDATE files SET deleted=?,trash_root=? WHERE id IN (SELECT id FROM descendants)""",
-                (ident,now(),ident))
+                (ident,owner,now(),ident))
         return {"id":ident}
 
     @app.post("/api/trash/{ident}/restore",dependencies=[Depends(browser_write)])
-    def restore(ident: str):
+    def restore(ident: str,owner: str = Depends(authorize)):
         with database(True) as db:
-            row=db.execute("SELECT * FROM files WHERE id=? AND trash_root=id",(identifier(ident),)).fetchone()
+            row=db.execute("SELECT * FROM files WHERE id=? AND owner=? AND trash_root=id",(identifier(ident),owner)).fetchone()
             if not row:
                 error(404,"Trash item not found")
-            if row["parent"] and not db.execute("SELECT 1 FROM files WHERE id=? AND deleted IS NULL",(row["parent"],)).fetchone():
+            if row["parent"] and not db.execute("SELECT 1 FROM files WHERE id=? AND owner=? AND deleted IS NULL",(row["parent"],owner)).fetchone():
                 db.execute("UPDATE files SET parent=NULL WHERE id=?",(ident,))
-            db.execute("UPDATE files SET deleted=NULL,trash_root=NULL WHERE trash_root=?",(ident,))
+            db.execute("UPDATE files SET deleted=NULL,trash_root=NULL WHERE trash_root=? AND owner=?",(ident,owner))
         return {"id":ident}
 
     @app.delete("/api/trash/{ident}",dependencies=[Depends(browser_write)])
-    def purge(ident: str):
+    def purge(ident: str,owner: str = Depends(authorize)):
         moved=[]
         try:
             with database(True) as db:
-                if not db.execute("SELECT 1 FROM files WHERE trash_root=id AND id=?",(identifier(ident),)).fetchone():
+                if not db.execute("SELECT 1 FROM files WHERE trash_root=id AND id=? AND owner=?",(identifier(ident),owner)).fetchone():
                     error(404,"Trash item not found")
-                for row in db.execute("SELECT id FROM files WHERE trash_root=? AND kind='file'",(ident,)):
+                for row in db.execute("SELECT id FROM files WHERE trash_root=? AND owner=? AND kind='file'",(ident,owner)):
                     token=identifier(row["id"])
                     source,dest=blobs/token,blobs/(token+".purge")
                     if source.exists():
                         source.replace(dest)
                         moved.append((source,dest))
                 sync_objects()
-                db.execute("DELETE FROM files WHERE trash_root=?",(ident,))
+                db.execute("DELETE FROM files WHERE trash_root=? AND owner=?",(ident,owner))
         except BaseException:
             for source,dest in moved:
                 dest.replace(source)
@@ -357,6 +544,8 @@ def configured():
         int(os.environ.get("CRIDERCLOUD_QUOTA_BYTES","10000000000")),
         int(os.environ.get("CRIDERCLOUD_MAX_FILE_BYTES","1000000000")),
         int(os.environ.get("CRIDERCLOUD_FREE_RESERVE_BYTES","12000000000")),
+        key=Path(os.environ["CRIDERCLOUD_KEY_FILE"]).read_bytes(),
+        total_cap=int(os.environ.get("CRIDERCLOUD_TOTAL_BYTES","40000000000")),
     )
 
 # Keep uvicorn backend.app:app for the original standalone configuration.

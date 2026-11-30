@@ -14,6 +14,8 @@ StateDirectoryMode=0700
 Environment=CRIDERCLOUD_DATA_DIR=/var/lib/cridercloud
 EnvironmentFile=/etc/cridercloud/service.env
 LoadCredential=owner-password:/etc/cridercloud/owner-password
+LoadCredential=storage-key:/etc/cridercloud/storage-key
+Environment=CRIDERCLOUD_KEY_FILE=%d/storage-key
 Environment=CRIDERCLOUD_PASSWORD_FILE=%d/owner-password
 ExecStart=/opt/cridercloud/venv/bin/python -B -m uvicorn backend.app:configured --factory --host 127.0.0.1 --port 18194 --workers 1 --limit-concurrency 32 --timeout-keep-alive 5 --no-access-log
 UMask=0077

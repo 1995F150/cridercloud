@@ -157,4 +157,101 @@ get("file-input").onchange = async event => {
     runRefresh();
   }
 };
-runRefresh();
+
+const inviteToken = new URLSearchParams(location.hash.slice(1)).get("invite");
+if (inviteToken) history.replaceState(null, "", location.pathname + location.search);
+
+function showSignIn(signup) {
+  get("workspace").hidden = true;
+  get("auth-panel").hidden = false;
+  get("auth-panel").querySelector("h1").textContent = signup ? "Create a CriderCloud account" : "Sign in to CriderCloud";
+  get("auth-submit").textContent = signup ? "Create account" : "Sign in";
+  get("login-password").autocomplete = signup ? "new-password" : "current-password";
+  get("login-password").minLength = signup ? 12 : 0;
+  get("auth-help").textContent = signup ? "Choose a password with at least 12 characters." :
+    "New here? Open an invitation link from the owner.";
+}
+function showWorkspace(account) {
+  get("auth-panel").hidden = true;
+  get("workspace").hidden = false;
+  get("account-label").textContent = "Signed in as " + account.username;
+  get("invite-settings").hidden = !account.can_invite;
+  get("invite-share").hidden = true;
+  get("invite-link").value = "";
+  state.folders = [];
+  state.trash = false;
+  get("search").value = "";
+  get("entries").replaceChildren();
+  runRefresh();
+}
+get("auth-form").onsubmit = async event => {
+  event.preventDefault();
+  const signup = Boolean(inviteToken);
+  const body = {username: get("login-user").value, password: get("login-password").value};
+  if (signup) body.invite = inviteToken;
+  get("auth-submit").disabled = true;
+  get("auth-status").textContent = "";
+  try {
+    showWorkspace(await api(signup ? "/api/auth/signup" : "/api/auth/login", "POST", body));
+    get("login-password").value = "";
+  } catch (error) { get("auth-status").textContent = error.message; }
+  finally { get("auth-submit").disabled = false; }
+};
+
+function toggleNavigation(open) {
+  get("cloud-nav").hidden = !open;
+  get("nav-toggle").setAttribute("aria-expanded", String(open));
+}
+get("nav-toggle").onclick = () => toggleNavigation(get("cloud-nav").hidden);
+for (const id of ["files-tab", "trash-tab"]) {
+  get(id).addEventListener("click", () => toggleNavigation(false));
+}
+get("logout").onclick = async () => {
+  try {
+    await api("/api/auth/logout", "POST");
+    location.replace(location.pathname);
+  } catch (error) { notify(error.message); }
+};
+async function listInvites() {
+  const invites = await api("/api/invites");
+  get("invites").replaceChildren(...invites.map(row => {
+    const expired = row.expires * 1000 <= Date.now();
+    const item = et("li", row.used_by ? "Joined as " + row.used_by : row.revoked ? "Revoked" :
+      expired ? "Expired" : "Expires " + new Date(row.expires * 1000).toLocaleString());
+    if (!row.used_by && !row.revoked && !expired) {
+      const revoke = et("button", "Revoke");
+      revoke.onclick = () => settingsAction(async () => {
+        await api("/api/invites/" + row.id, "DELETE");
+        await listInvites();
+      });
+      item.append(" ", revoke);
+    }
+    return item;
+  }));
+}
+async function settingsAction(action) {
+  get("settings-status").textContent = "";
+  try { await action(); }
+  catch (error) { get("settings-status").textContent = error.message; }
+}
+get("settings-tab").onclick = () => settingsAction(async () => {
+  toggleNavigation(false);
+  get("settings").showModal();
+  if (!get("invite-settings").hidden) await listInvites();
+});
+get("new-invite").onclick = () => settingsAction(async () => {
+  const invite = await api("/api/invites", "POST");
+  get("invite-link").value = location.origin + "/#invite=" + encodeURIComponent(invite.token);
+  get("invite-share").hidden = false;
+  await listInvites();
+});
+get("copy-invite").onclick = () => settingsAction(async () => {
+  const link = get("invite-link");
+  link.select();
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(link.value);
+    get("settings-status").textContent = "Link copied.";
+  }
+});
+if (inviteToken) showSignIn(true);
+else api("/api/auth/me").then(showWorkspace).catch(() => showSignIn(false));
