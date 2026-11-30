@@ -2,6 +2,10 @@
 const get = id => document.getElementById(id);
 const et = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
 const state = { folders: [], trash: false, refresh: 0, uploading: false };
+const inviteAddresses = {
+  lan: "https://192.168.0.10:12443/",
+  tailnet: "https://pve.tailb1a140.ts.net:11443/",
+};
 const mutation = { "X-CriderCloud": "upload" };
 const path = id => "/api/files/" + encodeURIComponent(id);
 const units = ["B", "KB", "MB", "GB", "TB"];
@@ -50,6 +54,68 @@ function nameDialog(title, previous, action) {
     catch (error) { notify(error.message); }
   };
 }
+const editableExtensions = new Set(".txt .md .py .js .ts .json .jsonl .html .css .xml .csv .ini .toml .yaml .yml .sql .sh .ps1".split(" "));
+const editLimit = 1024 * 1024;
+const isEditable = name => editableExtensions.has(name.toLowerCase().match(/\.[^.]+$/)?.[0]);
+let editing = null;
+
+async function openEditor(row) {
+  let original = "";
+  if (row) {
+    const response = await fetch(path(row.id));
+    if (!response.ok) throw new Error("Could not open file (" + response.status + ")");
+    const data = await response.arrayBuffer();
+    if (data.byteLength > editLimit) throw new Error("Editor limit is 1 MiB.");
+    original = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(data);
+    if (original.includes("\0")) throw new Error("This file is not plain text.");
+  }
+  editing = {row, parent: row ? row.parent : currentFolder(), crlf: original.includes("\r\n") && !original.replaceAll("\r\n","").includes("\n")};
+  get("editor-title").textContent = row ? "Edit file" : "New text file";
+  get("editor-name").value = row?.name ?? "untitled.txt";
+  get("editor-name").readOnly = !!row;
+  get("editor-body").value = original;
+  get("editor-status").textContent = row ? "Saving keeps the previous version in this folder and counts it toward storage." : "";
+  get("editor").showModal();
+}
+get("editor-close").onclick = () => get("editor").close();
+get("new-text").onclick = () => openEditor(null);
+get("editor").addEventListener("cancel", event => {
+  if (get("editor-save").disabled) event.preventDefault();
+});
+get("editor-form").onsubmit = async event => {
+  event.preventDefault();
+  if (get("editor-save").disabled) return;
+  const {row, parent, crlf} = editing;
+  const name = row?.name ?? get("editor-name").value.trim();
+  const body = get("editor-body").value;
+  const bytes = new TextEncoder().encode(crlf ? body.replaceAll("\n","\r\n") : body);
+  const status = get("editor-status");
+  if (!isEditable(name) || bytes.length > editLimit || body.includes("\0")) {
+    status.textContent = "Choose a text or code file extension and keep the content under 1 MiB.";
+    return;
+  }
+  const params = new URLSearchParams({name});
+  if (parent) params.set("parent",parent);
+  if (row) params.set("edit",row.id);
+  get("editor-save").disabled = get("editor-close").disabled = true;
+  try {
+    const response = await fetch("/api/files?" + params, {method:"POST",
+      headers:{...mutation,"Content-Type":"application/octet-stream"}, body:bytes});
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(typeof data.detail === "string" ? data.detail : "Save failed (" + response.status + ")");
+    }
+    get("editor").close();
+    notify("Saved " + name);
+    await refresh();
+  } catch (error) {
+    if (get("editor").open) status.textContent = error.message;
+    else notify(error.message);
+  } finally {
+    get("editor-save").disabled = get("editor-close").disabled = false;
+  }
+};
+
 function entry(row) {
   const tr = document.createElement("tr");
   const name = et("td", "");
@@ -57,6 +123,11 @@ function entry(row) {
     const folder = button("Folder · " + row.name, () => openFolder(row));
     folder.className = "folder";
     name.append(folder);
+  } else if (row.kind === "file" && !state.trash && row.size <= editLimit && isEditable(row.name)) {
+    const edit = button(row.name, () => openEditor(row));
+    edit.className = "folder";
+    edit.setAttribute("aria-label", "Edit " + row.name);
+    name.append(edit);
   } else name.textContent = row.kind === "folder" ? "Folder · " + row.name : row.name;
   const actions = et("td", "");
   const controls = et("div", "");
@@ -177,7 +248,7 @@ function showWorkspace(account) {
   get("account-label").textContent = "Signed in as " + account.username;
   get("invite-settings").hidden = !account.can_invite;
   get("invite-share").hidden = true;
-  get("invite-link").value = "";
+  for (const kind of Object.keys(inviteAddresses)) get("invite-" + kind).value = "";
   state.folders = [];
   state.trash = false;
   get("search").value = "";
@@ -241,17 +312,27 @@ get("settings-tab").onclick = () => settingsAction(async () => {
 });
 get("new-invite").onclick = () => settingsAction(async () => {
   const invite = await api("/api/invites", "POST");
-  get("invite-link").value = location.origin + "/#invite=" + encodeURIComponent(invite.token);
+  for (const [kind, base] of Object.entries(inviteAddresses)) {
+    get("invite-" + kind).value = base + "#invite=" + encodeURIComponent(invite.token);
+  }
   get("invite-share").hidden = false;
   await listInvites();
 });
-get("copy-invite").onclick = () => settingsAction(async () => {
-  const link = get("invite-link");
-  link.select();
-  if (navigator.clipboard) {
-    await navigator.clipboard.writeText(link.value);
-    get("settings-status").textContent = "Link copied.";
-  }
-});
+for (const kind of Object.keys(inviteAddresses)) {
+  get("copy-invite-" + kind).onclick = () => settingsAction(async () => {
+    const link = get("invite-" + kind);
+    link.select();
+    if (!navigator.clipboard) {
+      get("settings-status").textContent = "Link selected. Use your browser’s Copy option.";
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link.value);
+      get("settings-status").textContent = "Link copied.";
+    } catch {
+      get("settings-status").textContent = "Link selected. Use your browser’s Copy option.";
+    }
+  });
+}
 if (inviteToken) showSignIn(true);
 else api("/api/auth/me").then(showWorkspace).catch(() => showSignIn(false));

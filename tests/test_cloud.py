@@ -125,6 +125,8 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(owner.get("/api/files?q=family").json(),[])
             self.assertEqual(owner.get("/api/files/"+item).status_code,404)
             self.assertEqual(owner.patch("/api/files/"+item,json={"name":"stolen"},headers=WRITE).status_code,404)
+            self.assertEqual(owner.post("/api/files",params={"name":"family.jpg","edit":item},
+                                        content=b"x",headers=WRITE).status_code,404)
             self.assertEqual(owner.post("/api/files?name=x&parent="+folder,content=b"x",headers=WRITE).status_code,404)
             self.assertEqual(owner.get("/api/storage").json()["remaining"],1200)
             self.assertEqual(owner.post("/api/files?name=guest.txt",content=b"g"*800,headers=WRITE).status_code,201)
@@ -161,3 +163,17 @@ class CloudTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"does not match"):
             with TestClient(wrong_key):
                 pass
+
+    def test_editor_retains_prior_version_and_rejects_stale_writes(self):
+        with self.client as c:
+            original = self.put(c,"notes.txt",b"before").json()["id"]
+            self.assertEqual(self.put(c,"notes.txt",b"\xff",edit=original).status_code,400)
+            result = self.put(c,"notes.txt",b"after",edit=original)
+            self.assertEqual(result.status_code,201,result.text)
+            current = result.json()["id"]
+            self.assertEqual(c.get("/api/files/"+original,auth=AUTH).content,b"before")
+            self.assertEqual(c.get("/api/files/"+current,auth=AUTH).content,b"after")
+            self.assertEqual(self.put(c,"notes.txt",b"stale",edit=original).status_code,409)
+            rows = c.get("/api/files",auth=AUTH).json()
+            self.assertTrue(any(row["name"].startswith("notes.txt.previous-") for row in rows))
+            self.assertEqual(c.get("/api/storage",auth=AUTH).json()["used"],11)

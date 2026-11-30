@@ -45,6 +45,11 @@ dialog::backdrop{background:#0009}dialog input{width:100%;margin:.5rem 0 1rem}.d
 #auth-submit { margin-top: .6rem; }
 #settings { width: min(32rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto; }
 #invite-share { margin: 1rem 0; }
-#invite-link { width: 100%; }
+#invite-share input { width: 100%; }
 #invites { padding-inline-start: 1.25rem; }
 #invites li { margin-bottom: .5rem; }
+
+#editor { width: min(56rem, calc(100% - 2rem)); max-height: 90vh; overflow: auto; }
+#editor-form { display: grid; gap: .65rem; }
+#editor-body { width: 100%; min-height: 10rem; resize: vertical; padding: .75rem; color: inherit;
+  background: #101619; border: 1px solid #31423f; border-radius: .45rem; font: 1rem/1.5 monospace; }

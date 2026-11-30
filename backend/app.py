@@ -29,6 +29,8 @@ ID = re.compile(r"[a-f0-9]{32}")
 CHUNK = 1024 * 1024
 OVERHEAD = 64 * 1024
 MAX_ACTIVE = 4
+EDIT_LIMIT = 1024 * 1024
+EDIT_SUFFIXES = frozenset(".txt .md .py .js .ts .json .jsonl .html .css .xml .csv .ini .toml .yaml .yml .sql .sh .ps1".split())
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -378,7 +380,7 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
         return {"id":ident,"name":name,"kind":"folder","size":0}
 
     @app.post("/api/files",status_code=201,dependencies=[Depends(browser_write)])
-    async def upload(request: Request, parent: str | None = None, name: str | None = None, owner: str = Depends(authorize)):
+    async def upload(request: Request, parent: str | None = None, name: str | None = None, edit: str | None = None, owner: str = Depends(authorize)):
         multipart = request.headers.get("content-type","").split(";")[0].lower()=="multipart/form-data"
         raw_length = request.headers.get("content-length","")
         if not re.fullmatch(r"[0-9]{1,12}",raw_length):
@@ -390,6 +392,15 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
             error(413,"File too large")
         if not multipart:
             name=filename(name if name is not None else "")
+        if edit is not None and (multipart or length > EDIT_LIMIT):
+            error(413,"Editor saves are limited to 1 MiB of UTF-8 text")
+        def edit_target(db):
+            row = active(db,edit,owner)
+            if row["name"] != name or row["parent"] != parent:
+                error(409,"File changed. Reopen it before saving.")
+            if row["kind"] != "file" or row["size"] > EDIT_LIMIT or Path(name).suffix.lower() not in EDIT_SUFFIXES:
+                error(409,"This file cannot be edited")
+            return row
         charge = min(length,limit) if multipart else length
         disk_charge = encrypted_size(charge)
         ident=uuid.uuid4().hex
@@ -397,6 +408,8 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
         target=blobs/ident
         with database(True) as db:
             parent_ok(db,parent,owner)
+            if edit is not None:
+                edit_target(db)
             active_uploads,reserved_disk=db.execute("SELECT count(*),coalesce(sum(disk_bytes),0) FROM reservations").fetchone()
             if active_uploads>=MAX_ACTIVE:
                 error(429,"Too many concurrent uploads")
@@ -442,6 +455,21 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
                         await consume(chunks())
                     finally:
                         await form.close()
+                elif edit is not None:
+                    body=bytearray()
+                    async for chunk in request.stream():
+                        if len(body)+len(chunk)>length:
+                            error(400,"Upload length mismatch")
+                        body.extend(chunk)
+                    size=len(body)
+                    if size!=length:
+                        error(400,"Upload length mismatch")
+                    try:
+                        if "\x00" in body.decode("utf-8"):
+                            error(400,"Editor accepts plain UTF-8 text only")
+                    except UnicodeDecodeError:
+                        error(400,"Editor accepts plain UTF-8 text only")
+                    writer.write(body)
                 else:
                     await consume(request.stream())
                     if size!=length:
@@ -451,6 +479,12 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
                 os.fsync(output.fileno())
             with database(True) as db:
                 parent_ok(db,parent,owner)
+                if edit is not None:
+                    edit_target(db)
+                    stamp=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                    suffix=f".previous-{stamp}-{edit[:8]}"
+                    version=name.encode()[:255-len(suffix)].decode("utf-8","ignore")+suffix
+                    db.execute("UPDATE files SET name=? WHERE id=? AND owner=?",(version,edit,owner))
                 temporary.replace(target)
                 sync_objects()
                 db.execute("INSERT INTO files(id,name,size,parent,kind,modified,owner,encrypted) VALUES(?,?,?,?,'file',?,?,1)",

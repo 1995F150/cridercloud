@@ -40,6 +40,7 @@
       <input id="search" type="search" maxlength="255" placeholder="Search all files">
       <div id="create-actions">
         <button id="new-folder">New folder</button>
+        <button id="new-text">New text file</button>
         <button class="primary" id="upload">Upload files</button>
         <input type="file" id="file-input" multiple hidden>
       </div>
@@ -59,17 +60,37 @@
   <p id="account-label"></p>
   <section id="invite-settings" hidden>
     <h3>Invite people</h3>
-    <p>Each link works once and expires after 48 hours. Invitees need access to your Tailscale network.</p>
+    <p>Each invitation works once and expires after 48 hours. Choose the address your guest can reach.</p>
     <button id="new-invite" class="primary">Create sign-up link</button>
     <div id="invite-share" hidden>
-      <label for="invite-link">Sign-up link</label>
-      <input id="invite-link" readonly>
-      <button id="copy-invite">Copy link</button>
+      <label for="invite-lan">Home Wi-Fi sign-up link</label>
+      <input id="invite-lan" readonly>
+      <button id="copy-invite-lan">Copy Home Wi-Fi link</button>
+      <small>Guests need your home Wi-Fi and a trusted CriderCloud certificate.</small>
+      <label for="invite-tailnet">Tailscale sign-up link</label>
+      <input id="invite-tailnet" readonly>
+      <button id="copy-invite-tailnet">Copy Tailscale link</button>
+      <small>Guests need authorized access to your Tailscale network.</small>
+      <small>Both addresses redeem the same invitation. Create one invitation per person.</small>
     </div>
     <ul id="invites"></ul>
   </section>
   <p id="settings-status" role="status"></p>
   <form method="dialog"><button>Close</button></form>
+</dialog>
+<dialog id="editor">
+  <form id="editor-form">
+    <h2 id="editor-title">Text editor</h2>
+    <label for="editor-name">File name</label>
+    <input id="editor-name" maxlength="255" required>
+    <label for="editor-body">Contents</label>
+    <textarea id="editor-body" rows="18" spellcheck="false"></textarea>
+    <p id="editor-status" role="status"></p>
+    <div class="dialog-actions">
+      <button type="button" id="editor-close">Cancel</button>
+      <button class="primary" id="editor-save">Save</button>
+    </div>
+  </form>
 </dialog>
 <dialog id="name-dialog">
   <form id="name-form">

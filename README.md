@@ -6,6 +6,10 @@ Each user gets a private 10 GB quota in decimal units, including the recycle bin
 
 File contents are encrypted on disk with chunk-authenticated AES-256-GCM. Existing file objects are assigned to the owner and migrated by verifying a decrypted SHA-256 before atomic replacement. Files are decrypted on authorized downloads. SQLite metadata, including filenames and user names, is protected by filesystem permissions. Passwords created through sign-up are salted and hashed using scrypt. The existing owner password file remains protected by root filesystem permissions. HTTPS is required for browser sessions. The server can decrypt stored files, and historical plaintext copies in independent backups or disk snapshots are outside this migration.
 
+## Browser editing
+
+Click an editable filename to open the plain-text editor, or choose **New text file**. The editor accepts UTF-8 text and common code formats up to 1 MiB. Each save keeps the older contents in a downloadable sibling named with a `.previous-` timestamp suffix. The older copy counts against the quota. To recover it, download it and upload it under a chosen filename. An editor opened before another save must reopen the current file before submitting changes.
+
 ## Deployment and maintenance
 
 1. Provision a dedicated system account named `cridercloud`. Install the validated source under `/opt/cridercloud/app` and the packages from `requirements.lock` in `/opt/cridercloud/venv`.
