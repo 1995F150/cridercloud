@@ -1,0 +1,160 @@
+"use strict";
+const get = id => document.getElementById(id);
+const et = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
+const state = { folders: [], trash: false, refresh: 0, uploading: false };
+const mutation = { "X-CriderCloud": "upload" };
+const path = id => "/api/files/" + encodeURIComponent(id);
+const units = ["B", "KB", "MB", "GB", "TB"];
+const format = bytes => {
+  let i = 0;
+  while (bytes >= 1000 && i < units.length - 1) { bytes /= 1000; i++; }
+  return new Intl.NumberFormat(undefined, {maximumFractionDigits: i ? 2 : 0}).format(bytes) + " " + units[i];
+};
+const notify = message => { get("notice").textContent = message; };
+const currentFolder = () => state.folders.at(-1)?.id || null;
+async function api(url, method = "GET", body) {
+  const init = {method};
+  if (method !== "GET") init.headers = {...mutation};
+  if (body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(typeof data.detail === "string" ? data.detail : "Request failed (" + response.status + ")");
+  }
+  return response.json();
+}
+function button(text, action) {
+  const node = et("button", text);
+  node.onclick = () => void Promise.resolve().then(action).catch(error => notify(error.message));
+  return node;
+}
+function openFolder(row) {
+  if (get("search").value) state.folders = [];
+  state.folders.push({id:row.id,name:row.name});
+  get("search").value = "";
+  return refresh();
+}
+function nameDialog(title, previous, action) {
+  get("dialog-title").textContent = title;
+  get("name").value = previous;
+  get("name-dialog").showModal();
+  get("name-form").onsubmit = async event => {
+    event.preventDefault();
+    const name = get("name").value.trim();
+    if (!name) return;
+    get("name-dialog").close();
+    try { await action(name); await refresh(); }
+    catch (error) { notify(error.message); }
+  };
+}
+function entry(row) {
+  const tr = document.createElement("tr");
+  const name = et("td", "");
+  if (row.kind === "folder" && !state.trash) {
+    const folder = button("Folder · " + row.name, () => openFolder(row));
+    folder.className = "folder";
+    name.append(folder);
+  } else name.textContent = row.kind === "folder" ? "Folder · " + row.name : row.name;
+  const actions = et("td", "");
+  const controls = et("div", "");
+  controls.className = "row-actions";
+  if (state.trash) {
+    controls.append(button("Restore", async () => {
+      await api("/api/trash/" + row.id + "/restore", "POST"); await refresh();
+    }));
+    controls.append(button("Delete forever", async () => {
+      if (!confirm("Permanently delete this item and its contents?")) return;
+      await api("/api/trash/" + row.id, "DELETE"); await refresh();
+    }));
+  } else {
+    if (row.kind === "file") {
+      const link = et("a", "Download");
+      link.href = path(row.id); link.download = row.name; controls.append(link);
+    }
+    controls.append(button("Rename", () => nameDialog("Rename", row.name,
+      async name => api(path(row.id), "PATCH", {name}))));
+    controls.append(button("Move to bin", async () => { await api(path(row.id), "DELETE"); await refresh(); }));
+  }
+  actions.append(controls);
+  tr.append(name, et("td", new Date(row.modified).toLocaleString()), et("td", row.kind === "folder" ? "—" : format(row.size)), actions);
+  return tr;
+}
+async function refresh() {
+  const version = ++state.refresh;
+  const q = get("search").value.trim();
+  const params = new URLSearchParams();
+  if (state.trash) params.set("trash", "true");
+  else if (q) params.set("q", q);
+  else if (currentFolder()) params.set("parent", currentFolder());
+  const [rows, sizes] = await Promise.all([api("/api/files?" + params), api("/api/storage")]);
+  if (version !== state.refresh) return;
+  get("heading").textContent = state.trash ? "Recycle bin" : q ? "Search results" : state.folders.at(-1)?.name || "My files";
+  get("back").hidden = state.trash || !!q || !currentFolder();
+  get("search").hidden = state.trash;
+  get("create-actions").hidden = state.trash || !!q;
+  for (const [tab,selected] of [["files-tab",!state.trash],["trash-tab",state.trash]]) {
+    if (selected) get(tab).setAttribute("aria-current","page"); else get(tab).removeAttribute("aria-current");
+  }
+  get("entries").replaceChildren(...rows.map(entry));
+  get("empty").hidden = rows.length > 0;
+  get("empty").textContent = q ? "No matching files." : state.trash ? "The recycle bin is empty." : "This folder is empty.";
+  get("capacity").max = sizes.total;
+  get("capacity").value = sizes.used;
+  get("used").textContent = format(sizes.used) + " used of " + format(sizes.total);
+  get("remaining").textContent = format(sizes.remaining) + " available";
+  get("trash-usage").textContent = format(sizes.trash) + " in recycle bin";
+}
+function upload(file, parent) {
+  return new Promise((resolve, reject) => {
+    const query = new URLSearchParams({name:file.name});
+    if(parent) query.set("parent",parent);
+    const request = new XMLHttpRequest();
+    request.open("POST","/api/files?" + query);
+    request.responseType = "json";
+    request.setRequestHeader("Content-Type","application/octet-stream");
+    request.setRequestHeader("X-CriderCloud","upload");
+    request.upload.onprogress = event => {
+      if (event.lengthComputable) get("upload-progress").value = 100 * event.loaded / event.total;
+    };
+    request.onload = () => request.status === 201 ? resolve() :
+      reject(new Error(request.response?.detail || "Upload failed (" + request.status + ")"));
+    request.onerror = () => reject(new Error("Connection lost during upload"));
+    request.send(file);
+  });
+}
+const runRefresh = () => refresh().catch(error => notify(error.message));
+get("new-folder").onclick = () => nameDialog("New folder", "", name => api("/api/folders", "POST", {name,parent:currentFolder()}));
+get("cancel-name").onclick = () => get("name-dialog").close();
+get("back").onclick = () => { state.folders.pop(); runRefresh(); };
+get("search").oninput = runRefresh;
+get("files-tab").onclick = () => { state.trash=false; get("search").value=""; runRefresh(); };
+get("trash-tab").onclick = () => { state.trash=true; get("search").value=""; runRefresh(); };
+get("upload").onclick = () => get("file-input").click();
+get("file-input").onchange = async event => {
+  if (state.uploading) return;
+  const files = Array.from(event.target.files);
+  const parent = currentFolder();
+  state.uploading=true;
+  get("upload").disabled=true;
+  get("upload-progress").hidden=false;
+  let completed=0;
+  try {
+    for (const file of files) {
+      notify("Uploading "+file.name+"…");
+      get("upload-progress").value=0;
+      await upload(file,parent); completed++;
+    }
+    notify(completed === 1 ? "File uploaded." : completed + " files uploaded.");
+  } catch (error) { notify(error.message); }
+  finally {
+    state.uploading=false;
+    get("upload-progress").hidden=true;
+    get("upload").disabled=false;
+    event.target.value="";
+    runRefresh();
+  }
+};
+runRefresh();

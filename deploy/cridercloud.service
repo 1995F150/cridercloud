@@ -1,0 +1,40 @@
+[Unit]
+Description=CriderCloud private file storage
+After=network.target
+StartLimitIntervalSec=60s
+StartLimitBurst=4
+
+[Service]
+Type=exec
+User=cridercloud
+Group=cridercloud
+WorkingDirectory=/opt/cridercloud/app
+StateDirectory=cridercloud
+StateDirectoryMode=0700
+Environment=CRIDERCLOUD_DATA_DIR=/var/lib/cridercloud
+EnvironmentFile=/etc/cridercloud/service.env
+LoadCredential=owner-password:/etc/cridercloud/owner-password
+Environment=CRIDERCLOUD_PASSWORD_FILE=%d/owner-password
+ExecStart=/opt/cridercloud/venv/bin/python -B -m uvicorn backend.app:configured --factory --host 127.0.0.1 --port 18194 --workers 1 --limit-concurrency 32 --timeout-keep-alive 5 --no-access-log
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=384M
+TasksMax=40
+CPUQuota=100%
+Nice=10
+Restart=on-failure
+RestartSec=4s
+
+[Install]
+WantedBy=multi-user.target

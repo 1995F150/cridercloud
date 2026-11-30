@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CriderCloud</title><link rel="stylesheet" href="/assets/style.css">
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <aside>
+    <header><span class="mark" aria-hidden="true">◆</span><span>CriderCloud</span></header>
+    <nav aria-label="Storage views">
+      <button id="files-tab" aria-current="page">My files</button>
+      <button id="trash-tab">Recycle bin</button>
+    </nav>
+    <section class="capacity" aria-label="Storage usage">
+      <strong>Storage</strong>
+      <progress id="capacity" value="0" max="1"></progress>
+      <p id="used">Loading usage…</p><p id="remaining"></p><p id="trash-usage"></p>
+    </section>
+  </aside>
+  <main>
+    <div class="top">
+      <label for="search" class="sr-only">Search all files</label>
+      <input id="search" type="search" maxlength="255" placeholder="Search all files">
+      <div id="create-actions">
+        <button id="new-folder">New folder</button>
+        <button class="primary" id="upload">Upload files</button>
+        <input type="file" id="file-input" multiple hidden>
+      </div>
+    </div>
+    <div class="heading"><h1 id="heading">My files</h1><button id="back" hidden>Up one folder</button></div>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <progress id="upload-progress" aria-label="File upload progress" value="0" max="100" hidden></progress>
+    <div class="table-wrap">
+      <table><thead><tr><th scope="col">Name</th><th scope="col">Modified</th><th scope="col">Size</th><th scope="col">Actions</th></tr></thead>
+      <tbody id="entries"></tbody></table>
+    </div>
+    <p id="empty" hidden></p>
+  </main>
+</div>
+<dialog id="name-dialog">
+  <form id="name-form">
+    <h2 id="dialog-title"></h2>
+    <label for="name">Name</label>
+    <input id="name" required maxlength="255">
+    <div class="dialog-actions"><button type="button" id="cancel-name">Cancel</button><button class="primary">Save</button></div>
+  </form>
+</dialog>
+</body></html>
