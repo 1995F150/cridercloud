@@ -35,7 +35,7 @@ class EncryptedWriter:
             self.record(bytes(self.pending))
         self.record(b"")
 
-def plaintext(stream,key,ident,expected):
+def plaintext(stream,key,ident,expected,*,start=0,end=None):
     if stream.read(len(MAGIC))!=MAGIC:
         raise ValueError("Encrypted object header missing")
     prefix=stream.read(8)
@@ -43,8 +43,11 @@ def plaintext(stream,key,ident,expected):
         raise ValueError("Truncated encrypted header")
     cipher=AESGCM(key)
     aad=MAGIC+prefix+ident.encode("ascii")
-    index=0
-    left=expected
+    index=start//CHUNK
+    offset=index*CHUNK
+    if offset:
+        stream.seek(index*(CHUNK+20),os.SEEK_CUR)
+    left=expected-offset
     while True:
         size=stream.read(4)
         if len(size)!=4 or struct.unpack(">I",size)[0]!=min(CHUNK,left):
@@ -59,7 +62,13 @@ def plaintext(stream,key,ident,expected):
             if stream.read(1):
                 raise ValueError("Unexpected trailing ciphertext")
             return
-        yield data
+        if end is None:
+            yield data
+        else:
+            yield data[max(0,start-offset):end-offset]
+            if offset+length >= end:
+                return
+        offset+=length
         left-=length
         index+=1
 

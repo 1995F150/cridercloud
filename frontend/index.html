@@ -78,6 +78,18 @@
   <p id="settings-status" role="status"></p>
   <form method="dialog"><button>Close</button></form>
 </dialog>
+<dialog id="preview" aria-labelledby="preview-title">
+  <div class="preview-heading">
+    <h2 id="preview-title"></h2>
+    <form method="dialog"><button>Close</button></form>
+  </div>
+  <div id="preview-content"></div>
+  <p id="preview-status" role="status"></p>
+  <div class="dialog-actions">
+    <a id="preview-open" target="_blank" rel="noopener">Open in new tab</a>
+    <a id="preview-download" download>Download</a>
+  </div>
+</dialog>
 <dialog id="editor">
   <form id="editor-form">
     <h2 id="editor-title">Text editor</h2>

@@ -124,6 +124,7 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(owner.get("/api/invites").status_code,403)
             self.assertEqual(owner.get("/api/files?q=family").json(),[])
             self.assertEqual(owner.get("/api/files/"+item).status_code,404)
+            self.assertEqual(owner.get("/api/files/"+item+"/preview").status_code,404)
             self.assertEqual(owner.patch("/api/files/"+item,json={"name":"stolen"},headers=WRITE).status_code,404)
             self.assertEqual(owner.post("/api/files",params={"name":"family.jpg","edit":item},
                                         content=b"x",headers=WRITE).status_code,404)
@@ -177,3 +178,27 @@ class CloudTests(unittest.TestCase):
             rows = c.get("/api/files",auth=AUTH).json()
             self.assertTrue(any(row["name"].startswith("notes.txt.previous-") for row in rows))
             self.assertEqual(c.get("/api/storage",auth=AUTH).json()["used"],11)
+
+    def test_preview_auth_types_and_encrypted_range(self):
+        app=create_app(self.root,AUTH[1],key=KEY,legacy_basic=True,reserve=0)
+        with TestClient(app) as c:
+            media=b"\x00\x00\x00\x18ftypmp42"+b"a"*(1024*1024)+b"tail"
+            ident=self.put(c,"clip.mp4",media).json()["id"]
+            url="/api/files/"+ident+"/preview"
+            self.assertEqual(c.get(url).status_code,401)
+            opened=c.get(url,auth=AUTH)
+            self.assertEqual(opened.headers["content-type"],"video/mp4")
+            self.assertEqual(opened.content,media)
+            for header,expected in (("bytes=-4",b"tail"),
+                                    ("bytes=1048570-1048580",media[1048570:1048581])):
+                result=c.get(url,auth=AUTH,headers={"Range":header})
+                self.assertEqual(result.status_code,206)
+                self.assertEqual(result.content,expected)
+            self.assertEqual(c.get(url,auth=AUTH,headers={"Range":"bytes=99999999-"}).status_code,416)
+            for name,data in (("fake.png",b"<html>"),("vector.svg",b"<svg/>")):
+                invalid=self.put(c,name,data).json()["id"]
+                self.assertEqual(c.get("/api/files/"+invalid+"/preview",auth=AUTH).status_code,415)
+            pdf=self.put(c,"document.pdf",b"%PDF-1.4\n").json()["id"]
+            inline=c.get("/api/files/"+pdf+"/preview",auth=AUTH)
+            self.assertEqual(inline.headers["x-frame-options"],"SAMEORIGIN")
+            self.assertEqual(inline.headers["content-type"],"application/pdf")

@@ -7,7 +7,7 @@ import threading
 from urllib.parse import quote
 from time import time
 
-from . import accounts
+from . import accounts, preview
 from .crypto import EncryptedWriter, encrypted_size, plaintext
 import os
 from pathlib import Path
@@ -215,12 +215,13 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'self'; style-src 'self'; "
-            "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-        )
+        response.headers.setdefault("Content-Security-Policy", (
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+            "media-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'self'"
+        ))
         return response
 
     def parent_ok(db, parent, owner):
@@ -512,6 +513,38 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
                 "Content-Length":str(row["size"]),
                 "Content-Disposition":"attachment; filename*=UTF-8''"+quote(row["name"],safe=""),
             })
+
+    @app.get("/api/files/{ident}/preview")
+    def view(ident: str, request: Request, owner: str = Depends(authorize)):
+        with database() as db:
+            row = active(db,ident,owner)
+        if row["kind"] != "file":
+            error(404,"File not found")
+        kind = preview.TYPES.get(Path(row["name"]).suffix.lower())
+        if not kind or not row["size"]:
+            error(415,"Preview unavailable")
+        try:
+            with (blobs/ident).open("rb") as stream:
+                header = next(plaintext(stream,key,ident,row["size"],end=min(row["size"],32)))
+        except FileNotFoundError:
+            error(404,"File not found")
+        if not preview.matches(kind,header):
+            error(415,"Unsupported preview content")
+        requested = request.headers.get("range")
+        try:
+            start,end = preview.byte_range(requested,row["size"])
+        except ValueError:
+            raise HTTPException(416,"Range unavailable",headers={"Content-Range":f"bytes */{row['size']}"}) from None
+        def contents():
+            with (blobs/ident).open("rb") as stream:
+                yield from plaintext(stream,key,ident,row["size"],start=start,end=end if requested else None)
+        headers = {"Content-Length":str(end-start),"Accept-Ranges":"bytes",
+                   "Content-Disposition":"inline; filename*=UTF-8''"+quote(row["name"],safe=""),
+                   "Content-Security-Policy":"default-src 'none'; frame-ancestors 'self'",
+                   "X-Frame-Options":"SAMEORIGIN"}
+        if requested:
+            headers["Content-Range"] = f"bytes {start}-{end-1}/{row['size']}"
+        return StreamingResponse(contents(),media_type=kind,status_code=206 if requested else 200,headers=headers)
 
     @app.patch("/api/files/{ident}",dependencies=[Depends(browser_write)])
     def rename(ident: str,item: Named,owner: str = Depends(authorize)):

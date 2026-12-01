@@ -116,9 +116,52 @@ get("editor-form").onsubmit = async event => {
   }
 };
 
+const imageTypes = new Set(["PNG","JPG","JPEG","GIF","WEBP","AVIF"]);
+const videoTypes = new Set(["MP4","M4V","MOV","WEBM","OGV"]);
+function previewKind(extension) {
+  if (imageTypes.has(extension)) return "image";
+  if (videoTypes.has(extension)) return "video";
+  if (extension === "PDF") return "pdf";
+  return null;
+}
+const previewUrl = id => path(id) + "/preview";
+
+function openPreview(row, kind) {
+  const dialog = get("preview");
+  const status = get("preview-status");
+  get("preview-title").textContent = row.name;
+  status.textContent = "";
+  const media = document.createElement({image:"img",video:"video",pdf:"iframe"}[kind]);
+  media.src = previewUrl(row.id);
+  if (kind === "image") media.alt = row.name;
+  if (kind === "pdf") media.title = row.name;
+  if (kind === "video") {
+    media.controls = true;
+    media.preload = "metadata";
+    media.playsInline = true;
+  }
+  media.addEventListener("error", () => {
+    status.textContent = "This file could not be previewed in your browser. You can download it below.";
+  });
+  get("preview-content").replaceChildren(media);
+  get("preview-open").href = media.src;
+  const download = get("preview-download");
+  download.href = path(row.id);
+  download.download = row.name;
+  dialog.showModal();
+}
+get("preview").addEventListener("close", () => {
+  get("preview-content").replaceChildren();
+  get("preview-title").textContent = "";
+  get("preview-open").removeAttribute("href");
+  get("preview-download").removeAttribute("href");
+});
+
 function entry(row) {
   const tr = document.createElement("tr");
   const name = et("td", "");
+  const extension = row.kind === "file" ? row.name.match(/\.([a-z0-9]{1,12})$/i)?.[1].toUpperCase() : null;
+  const kind = !state.trash && row.size > 0 ? previewKind(extension) : null;
   if (row.kind === "folder" && !state.trash) {
     const folder = button("Folder · " + row.name, () => openFolder(row));
     folder.className = "folder";
@@ -128,7 +171,26 @@ function entry(row) {
     edit.className = "folder";
     edit.setAttribute("aria-label", "Edit " + row.name);
     name.append(edit);
+  } else if (kind) {
+    const preview = button(row.name, () => openPreview(row,kind));
+    preview.className = "file-preview";
+    if (kind === "image" && row.size <= 8 * 1024 * 1024) {
+      const thumbnail = document.createElement("img");
+      thumbnail.className = "file-thumbnail";
+      thumbnail.loading = "lazy";
+      thumbnail.decoding = "async";
+      thumbnail.alt = "";
+      thumbnail.src = previewUrl(row.id);
+      thumbnail.addEventListener("error", () => thumbnail.remove(), {once:true});
+      preview.prepend(thumbnail);
+    }
+    name.append(preview);
   } else name.textContent = row.kind === "folder" ? "Folder · " + row.name : row.name;
+  if (extension) {
+    const label = et("small", extension);
+    label.className = "file-type";
+    name.append(label);
+  }
   const actions = et("td", "");
   const controls = et("div", "");
   controls.className = "row-actions";
