@@ -125,6 +125,7 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(owner.get("/api/files?q=family").json(),[])
             self.assertEqual(owner.get("/api/files/"+item).status_code,404)
             self.assertEqual(owner.get("/api/files/"+item+"/preview").status_code,404)
+            self.assertEqual(owner.get("/api/files/"+item+"/text").status_code,404)
             self.assertEqual(owner.patch("/api/files/"+item,json={"name":"stolen"},headers=WRITE).status_code,404)
             self.assertEqual(owner.post("/api/files",params={"name":"family.jpg","edit":item},
                                         content=b"x",headers=WRITE).status_code,404)
@@ -202,3 +203,57 @@ class CloudTests(unittest.TestCase):
             inline=c.get("/api/files/"+pdf+"/preview",auth=AUTH)
             self.assertEqual(inline.headers["x-frame-options"],"SAMEORIGIN")
             self.assertEqual(inline.headers["content-type"],"application/pdf")
+
+    def test_text_preview_inert_content_and_sensitive_names(self):
+        with self.client as c:
+            code=b"<script>document.body.setAttribute('executed','yes')</script>"
+            ident=self.put(c,"example.html",code).json()["id"]
+            url="/api/files/"+ident+"/text"
+            self.assertEqual(c.get(url).status_code,401)
+            result=c.get(url,auth=AUTH)
+            self.assertEqual(result.headers["content-type"],"application/json")
+            self.assertEqual(result.json()["text"],code.decode())
+            self.assertTrue(result.json()["editable"])
+            self.assertEqual(c.get("/api/files/"+ident+"/preview",auth=AUTH).status_code,415)
+            for name,content in ((".env",b"TOKEN=synthetic"),("report.txt",b"a\x00b"),("blob",b"\xff\x00")):
+                invalid=self.put(c,name,content).json()["id"]
+                self.assertEqual(c.get("/api/files/"+invalid+"/text",auth=AUTH).status_code,415)
+                self.assertEqual(c.get("/api/files/"+invalid,auth=AUTH).content,content)
+
+    def test_text_preview_pages_and_encoding(self):
+        app=create_app(self.root,AUTH[1],key=KEY,legacy_basic=True,reserve=0)
+        with TestClient(app) as c:
+            text="a"*32767+"éEND\n"
+            for name,body,encoding in (
+                ("README",text.encode(),"utf-8"),
+                ("settings.cfg",b"\xff\xfe"+("x"*17000+"😀\n").encode("utf-16-le"),"utf-16-le"),
+            ):
+                ident=self.put(c,name,body).json()["id"]
+                url="/api/files/"+ident+"/text"
+                first=c.get(url,auth=AUTH).json()
+                self.assertEqual(first["encoding"],encoding)
+                second=c.get(url,auth=AUTH,params={"offset":first["next_offset"]}).json()
+                expected=body.decode("utf-16" if encoding=="utf-16-le" else encoding)
+                self.assertEqual(first["text"]+second["text"],expected)
+                self.assertIsNone(second["next_offset"])
+                self.assertEqual(c.get(url,auth=AUTH,params={"offset":-1}).status_code,416)
+                if encoding=="utf-16-le":
+                    self.assertFalse(first["editable"])
+                    self.assertEqual(self.put(c,name,b"replacement",edit=ident).status_code,415)
+
+    def test_synthetic_backup_restoration(self):
+        import shutil
+        with self.client as c:
+            ident=self.put(c,"backup-test.txt",b"synthetic file").json()["id"]
+            c.get("/api/files/"+ident,auth=AUTH).raise_for_status()
+        with TemporaryDirectory() as directory:
+            restored=Path(directory)
+            with closing(sqlite3.connect(self.root/"metadata.sqlite3")) as original, closing(
+                    sqlite3.connect(restored/"metadata.sqlite3")) as snapshot:
+                original.backup(snapshot)
+            shutil.copytree(self.root/"objects",restored/"objects")
+            self.assertNotEqual((restored/"objects"/ident).read_bytes(),b"synthetic file")
+            app=create_app(restored,AUTH[1],key=KEY,legacy_basic=True,reserve=0)
+            with TestClient(app) as c:
+                self.assertEqual(c.get("/api/files/"+ident).status_code,401)
+                self.assertEqual(c.get("/api/files/"+ident,auth=AUTH).content,b"synthetic file")

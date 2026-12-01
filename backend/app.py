@@ -7,7 +7,7 @@ import threading
 from urllib.parse import quote
 from time import time
 
-from . import accounts, preview
+from . import accounts, preview, textfiles
 from .crypto import EncryptedWriter, encrypted_size, plaintext
 import os
 from pathlib import Path
@@ -30,7 +30,6 @@ CHUNK = 1024 * 1024
 OVERHEAD = 64 * 1024
 MAX_ACTIVE = 4
 EDIT_LIMIT = 1024 * 1024
-EDIT_SUFFIXES = frozenset(".txt .md .py .js .ts .json .jsonl .html .css .xml .csv .ini .toml .yaml .yml .sql .sh .ps1".split())
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -367,8 +366,11 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
             else:
                 parent_ok(db,parent,owner)
                 clause,args="parent IS ? AND deleted IS NULL",(parent,)
-            return [dict(row) for row in db.execute(
+            rows = [dict(row) for row in db.execute(
                 f"SELECT * FROM files WHERE owner=? AND {clause} ORDER BY kind DESC,name COLLATE NOCASE,id",(owner,*args))]
+            for row in rows:
+                row["text_candidate"] = row["kind"] == "file" and textfiles.eligible(row["name"])
+            return rows
 
     @app.post("/api/folders",status_code=201,dependencies=[Depends(browser_write)])
     def mkdir(folder: Folder, owner: str = Depends(authorize)):
@@ -399,7 +401,7 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
             row = active(db,edit,owner)
             if row["name"] != name or row["parent"] != parent:
                 error(409,"File changed. Reopen it before saving.")
-            if row["kind"] != "file" or row["size"] > EDIT_LIMIT or Path(name).suffix.lower() not in EDIT_SUFFIXES:
+            if row["kind"] != "file" or row["size"] > EDIT_LIMIT or not textfiles.eligible(name):
                 error(409,"This file cannot be edited")
             return row
         charge = min(length,limit) if multipart else length
@@ -410,7 +412,17 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
         with database(True) as db:
             parent_ok(db,parent,owner)
             if edit is not None:
-                edit_target(db)
+                original = edit_target(db)
+                try:
+                    with (blobs/edit).open("rb") as stream:
+                        prior = b"".join(plaintext(stream,key,edit,original["size"]))
+                    encoding,_ = textfiles.detect_encoding(prior,True)
+                except (UnicodeError,ValueError):
+                    error(415,"Only UTF-8 text can be edited")
+                except FileNotFoundError:
+                    error(404,"File not found")
+                if encoding != "utf-8":
+                    error(415,"Only UTF-8 text can be edited")
             active_uploads,reserved_disk=db.execute("SELECT count(*),coalesce(sum(disk_bytes),0) FROM reservations").fetchone()
             if active_uploads>=MAX_ACTIVE:
                 error(429,"Too many concurrent uploads")
@@ -513,6 +525,43 @@ def create_app(root, password, quota=10_000_000_000, limit=1_000_000_000,
                 "Content-Length":str(row["size"]),
                 "Content-Disposition":"attachment; filename*=UTF-8''"+quote(row["name"],safe=""),
             })
+
+    @app.get("/api/files/{ident}/text")
+    def text_view(ident: str, offset: int | None = None, owner: str = Depends(authorize)):
+        with database() as db:
+            row = active(db,ident,owner)
+        if row["kind"] != "file":
+            error(404,"File not found")
+        if not textfiles.eligible(row["name"]):
+            error(415,"Text preview unavailable. Use Download if you need the file.")
+        size = row["size"]
+        try:
+            with (blobs/ident).open("rb") as stream:
+                header = next(plaintext(stream,key,ident,size,end=min(size,textfiles.SAMPLE)),b"")
+                encoding,bom = textfiles.detect_encoding(header,len(header)==size)
+                start = bom if offset is None else offset
+                if not bom <= start <= size or (encoding.startswith("utf-16") and (start-bom)%2):
+                    error(416,"Invalid text page offset")
+                stop = min(size,start+textfiles.PAGE)
+                stream.seek(0)
+                raw = b"".join(plaintext(stream,key,ident,size,start=start,end=stop)) if start<stop else b""
+            text,consumed = textfiles.decode(raw,encoding,stop==size)
+            next_offset = start+consumed
+        except FileNotFoundError:
+            error(404,"File not found")
+        except (UnicodeError,ValueError):
+            error(415,"This file is not supported plain text. Use Download to open it locally.")
+        if stop<size:
+            newline = text.rfind("\n")
+            if newline >= 0 and newline >= len(text)//2:
+                text = text[:newline+1]
+                next_offset = start+len(text.encode(encoding))
+        lines = text.splitlines(keepends=True)
+        if len(lines)>500:
+            text = "".join(lines[:500])
+            next_offset = start+len(text.encode(encoding))
+        return {"text":text,"next_offset":next_offset if next_offset<size else None,"encoding":encoding,
+                "size":size,"modified":row["modified"],"editable":encoding=="utf-8" and size<=EDIT_LIMIT}
 
     @app.get("/api/files/{ident}/preview")
     def view(ident: str, request: Request, owner: str = Depends(authorize)):

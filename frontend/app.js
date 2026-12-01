@@ -54,14 +54,14 @@ function nameDialog(title, previous, action) {
     catch (error) { notify(error.message); }
   };
 }
-const editableExtensions = new Set(".txt .md .py .js .ts .json .jsonl .html .css .xml .csv .ini .toml .yaml .yml .sql .sh .ps1".split(" "));
 const editLimit = 1024 * 1024;
-const isEditable = name => editableExtensions.has(name.toLowerCase().match(/\.[^.]+$/)?.[0]);
 let editing = null;
 
 async function openEditor(row) {
   let original = "";
   if (row) {
+    const metadata = await api(path(row.id) + "/text");
+    if (!metadata.editable) throw new Error("This file can be viewed but cannot be edited.");
     const response = await fetch(path(row.id));
     if (!response.ok) throw new Error("Could not open file (" + response.status + ")");
     const data = await response.arrayBuffer();
@@ -69,7 +69,7 @@ async function openEditor(row) {
     original = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(data);
     if (original.includes("\0")) throw new Error("This file is not plain text.");
   }
-  editing = {row, parent: row ? row.parent : currentFolder(), crlf: original.includes("\r\n") && !original.replaceAll("\r\n","").includes("\n")};
+  editing = {row, original: original.replace(/\r\n?/g,"\n"), parent: row ? row.parent : currentFolder(), crlf: original.includes("\r\n") && !original.replaceAll("\r\n","").includes("\n")};
   get("editor-title").textContent = row ? "Edit file" : "New text file";
   get("editor-name").value = row?.name ?? "untitled.txt";
   get("editor-name").readOnly = !!row;
@@ -77,27 +77,81 @@ async function openEditor(row) {
   get("editor-status").textContent = row ? "Saving keeps the previous version in this folder and counts it toward storage." : "";
   get("editor").showModal();
 }
-get("editor-close").onclick = () => get("editor").close();
+const editorChanged = () => editing && (get("editor-body").value !== editing.original ||
+  get("editor-name").value !== (editing.row?.name ?? "untitled.txt"));
+function canDismissEditor() {
+  return !get("editor-save").disabled && (!editorChanged() || confirm("Discard unsaved changes?"));
+}
+get("editor-close").onclick = () => { if (canDismissEditor()) get("editor").close(); };
+get("editor-save-as").onclick = () => {
+  editing.saveAs = true;
+  const name = get("editor-name");
+  name.readOnly = false;
+  name.value = "Copy of " + name.value;
+  name.select();
+  get("editor-status").textContent = "Choose a name, then Save to create a separate file.";
+};
+get("editor").addEventListener("close", () => { editing = null; });
+window.addEventListener("beforeunload", event => {
+  if (get("editor").open && editorChanged()) { event.preventDefault(); event.returnValue = ""; }
+});
+function findEditorText() {
+  const needle = get("editor-find").value;
+  if (!needle) return;
+  const field = get("editor-body");
+  let index = field.value.indexOf(needle,field.selectionEnd);
+  if (index < 0) index = field.value.indexOf(needle);
+  if (index < 0) { get("editor-status").textContent = "No match."; return; }
+  field.focus();
+  field.setSelectionRange(index,index+needle.length);
+}
+get("editor-find-next").onclick = findEditorText;
+get("editor-replace").onclick = () => {
+  const field = get("editor-body");
+  const needle = get("editor-find").value;
+  if (needle && field.value.slice(field.selectionStart,field.selectionEnd) === needle) {
+    field.focus();
+    document.execCommand("insertText",false,get("editor-replacement").value);
+  }
+  findEditorText();
+};
+get("editor").addEventListener("keydown", event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    get("editor-form").requestSubmit();
+  }
+});
+get("editor-body").addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+  const field = event.currentTarget;
+  const position = field.selectionStart;
+  const start = field.value.lastIndexOf("\n",position-1)+1;
+  const indentation = field.value.slice(start,position).match(/^[ \t]+/)?.[0];
+  if (indentation) {
+    event.preventDefault();
+    document.execCommand("insertText",false,"\n"+indentation);
+  }
+});
 get("new-text").onclick = () => openEditor(null);
 get("editor").addEventListener("cancel", event => {
-  if (get("editor-save").disabled) event.preventDefault();
+  if (!canDismissEditor()) event.preventDefault();
 });
 get("editor-form").onsubmit = async event => {
   event.preventDefault();
   if (get("editor-save").disabled) return;
-  const {row, parent, crlf} = editing;
-  const name = row?.name ?? get("editor-name").value.trim();
+  const {row, parent, crlf, saveAs} = editing;
+  const name = row && !saveAs ? row.name : get("editor-name").value.trim();
   const body = get("editor-body").value;
   const bytes = new TextEncoder().encode(crlf ? body.replaceAll("\n","\r\n") : body);
   const status = get("editor-status");
-  if (!isEditable(name) || bytes.length > editLimit || body.includes("\0")) {
-    status.textContent = "Choose a text or code file extension and keep the content under 1 MiB.";
+  if (!name || bytes.length > editLimit || body.includes("\0")) {
+    status.textContent = "Enter a filename and keep the text under 1 MiB.";
     return;
   }
   const params = new URLSearchParams({name});
   if (parent) params.set("parent",parent);
-  if (row) params.set("edit",row.id);
-  get("editor-save").disabled = get("editor-close").disabled = true;
+  if (row && !saveAs) params.set("edit",row.id);
+  get("editor-save").disabled = get("editor-close").disabled = get("editor-save-as").disabled = true;
   try {
     const response = await fetch("/api/files?" + params, {method:"POST",
       headers:{...mutation,"Content-Type":"application/octet-stream"}, body:bytes});
@@ -112,9 +166,166 @@ get("editor-form").onsubmit = async event => {
     if (get("editor").open) status.textContent = error.message;
     else notify(error.message);
   } finally {
-    get("editor-save").disabled = get("editor-close").disabled = false;
+    get("editor-save").disabled = get("editor-close").disabled = get("editor-save-as").disabled = false;
   }
 };
+
+let viewing = null;
+const codeToken = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*|#.*|\b(?:def|return|class|if|else|for|while|import|from|const|let|var|function|public|private|SELECT|FROM|WHERE|true|false|null|None|True|False)\b|\b\d+(?:\.\d+)?\b)/g;
+const codeName = /(?:\.(?:py|js|ts|jsx|tsx|html?|css|c|h|cpp|cs|java|kt|swift|rs|go|php|lua|sql|sh|bash|zsh|ps1|bat|cmd|jsonl?|xml|ya?ml|toml|ini|cfg|conf|md)|dockerfile|makefile)$/i;
+
+function highlight(line, content, enabled) {
+  if (!enabled) { content.textContent = line; return; }
+  let cursor = 0;
+  for (const match of line.matchAll(codeToken)) {
+    content.append(document.createTextNode(line.slice(cursor,match.index)));
+    const token = et("span", match[0]);
+    token.className = /^["']/.test(match[0]) ? "token-string" : /^(?:#|\/\/)/.test(match[0]) ? "token-comment" :
+      /^\d/.test(match[0]) ? "token-number" : "token-keyword";
+    content.append(token);
+    cursor = match.index + match[0].length;
+  }
+  content.append(document.createTextNode(line.slice(cursor)));
+}
+
+async function loadTextPage(index) {
+  const state = viewing;
+  const page = state.pages[index];
+  const status = get("text-status");
+  get("text-previous").disabled = get("text-next").disabled = true;
+  const suffix = page.offset === null ? "" : "?offset=" + page.offset;
+  try {
+    const payload = await api(path(state.row.id) + "/text" + suffix);
+    if (viewing !== state) return;
+    const {text,encoding,next_offset,editable} = payload;
+    state.index = index;
+    state.data = payload;
+    state.match = -1;
+    const lines = text.replace(/\r\n?/g,"\n").split("\n");
+    if (next_offset !== null && lines.at(-1) === "") lines.pop();
+    const displayed = lines.map((line, i) => {
+      const row = et("span","");
+      row.className = "code-line";
+      const number = et("span",String(page.line+i));
+      number.className = "line-number";
+      number.setAttribute("aria-hidden","true");
+      const content = et("span","");
+      content.className = "line-content";
+      highlight(line,content,codeName.test(state.row.name));
+      row.append(number,content);
+      return row;
+    });
+    get("text-code").replaceChildren(...displayed);
+    get("text-code").scrollTop = 0;
+    if (next_offset !== null && !state.pages[index+1]) {
+      state.pages[index+1] = {offset:next_offset,line:page.line+(text.match(/\n/g)?.length ?? 0)};
+    }
+    get("text-meta").textContent = format(payload.size) + " · " + new Date(payload.modified).toLocaleString() + " · " + encoding.toUpperCase();
+    get("text-edit").hidden = !editable;
+    get("text-copy-all").disabled = payload.size > editLimit;
+    get("text-copy").disabled = false;
+    get("text-previous").disabled = index === 0;
+    get("text-next").disabled = next_offset === null;
+    status.textContent = "Page " + (index+1);
+  } catch (error) {
+    if (viewing === state) {
+      get("text-previous").disabled = state.index === 0;
+      status.textContent = error.message;
+    }
+  }
+}
+function openTextViewer(row) {
+  viewing = {row, index:0, pages:[{offset:null,line:1}], data:null, match:-1};
+  get("text-title").textContent = row.name;
+  get("text-meta").textContent = format(row.size) + " · " + new Date(row.modified).toLocaleString();
+  const link = get("text-download");
+  link.href = path(row.id);
+  link.download = row.name;
+  get("text-code").replaceChildren();
+  get("text-find").value = "";
+  get("text-edit").hidden = true;
+  for (const id of ["text-copy","text-copy-all","text-previous","text-next"]) get(id).disabled = true;
+  get("text-tools").hidden = !row.text_candidate;
+  get("text-code").hidden = !row.text_candidate;
+  get("text-status").textContent = row.text_candidate ? "Loading preview…" : "This file is available to download.";
+  get("text-viewer").showModal();
+  if (row.text_candidate) void loadTextPage(0);
+}
+get("text-viewer").addEventListener("close", () => { viewing = null; get("text-code").replaceChildren(); });
+get("text-next").onclick = () => loadTextPage(viewing.index+1);
+get("text-previous").onclick = () => loadTextPage(viewing.index-1);
+get("text-edit").onclick = async () => {
+  const row = viewing.row;
+  get("text-viewer").close();
+  try { await openEditor(row); } catch (error) { notify(error.message); }
+};
+get("text-find-next").onclick = async () => {
+  const state = viewing;
+  const term = get("text-find").value.toLowerCase();
+  if (!state?.data || state.searching || !term) return;
+  const next = get("text-find-next");
+  state.searching = next.disabled = true;
+  try {
+    for (let checked = 0; checked < 8 && viewing === state; checked++) {
+      const lines = Array.from(get("text-code").children);
+      for (const line of lines) line.classList.remove("match");
+      for (let index = state.match+1; index < lines.length; index++) {
+        if (lines[index].lastElementChild.textContent.toLowerCase().includes(term)) {
+          lines[index].classList.add("match");
+          lines[index].scrollIntoView({block:"nearest"});
+          state.match = index;
+          get("text-status").textContent = "Match on line " + lines[index].firstElementChild.textContent;
+          return;
+        }
+      }
+      if (state.data.next_offset === null) {
+        state.match = -1;
+        get("text-status").textContent = "No further matches. Use Previous page to search earlier text.";
+        return;
+      }
+      if (checked === 7) break;
+      const prior = state.index;
+      await loadTextPage(prior+1);
+      if (viewing !== state || state.index === prior) return;
+    }
+    if (viewing === state) get("text-status").textContent = "Searched eight pages. Choose Next page to continue.";
+  } finally {
+    state.searching = next.disabled = false;
+  }
+};
+get("text-find").addEventListener("input", () => { if (viewing) viewing.match = -1; });
+get("text-find").addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); get("text-find-next").click(); }
+});
+for (const [id,klass] of [["text-wrap","wrapped"],["text-theme","light"],["text-full","expanded"]]) {
+  get(id).onclick = () => get(id).setAttribute("aria-pressed", String(get("text-viewer").classList.toggle(klass)));
+}
+let fontSize = 2;
+for (const [id,delta] of [["text-smaller",-1],["text-larger",1]]) {
+  get(id).onclick = () => {
+    fontSize = Math.max(0,Math.min(5,fontSize+delta));
+    get("text-code").dataset.font = fontSize;
+  };
+}
+async function clipboardText(all) {
+  const state = viewing;
+  if (!state?.data) return;
+  try {
+    let text = window.getSelection().toString() || state.data.text;
+    if (all) {
+      if (state.data.size > editLimit) throw new Error("Files over 1 MiB can be copied a page at a time or downloaded.");
+      const response = await fetch(path(state.row.id));
+      if (!response.ok) throw new Error("Could not read file.");
+      text = new TextDecoder(state.data.encoding,{fatal:true}).decode(await response.arrayBuffer());
+    }
+    await navigator.clipboard.writeText(text);
+    if (viewing === state) get("text-status").textContent = "Copied.";
+  } catch (error) {
+    if (viewing === state) get("text-status").textContent = error.message || "Clipboard unavailable.";
+  }
+}
+get("text-copy").onclick = () => clipboardText(false);
+get("text-copy-all").onclick = () => clipboardText(true);
 
 const imageTypes = new Set(["PNG","JPG","JPEG","GIF","WEBP","AVIF"]);
 const videoTypes = new Set(["MP4","M4V","MOV","WEBM","OGV"]);
@@ -166,11 +377,11 @@ function entry(row) {
     const folder = button("Folder · " + row.name, () => openFolder(row));
     folder.className = "folder";
     name.append(folder);
-  } else if (row.kind === "file" && !state.trash && row.size <= editLimit && isEditable(row.name)) {
-    const edit = button(row.name, () => openEditor(row));
-    edit.className = "folder";
-    edit.setAttribute("aria-label", "Edit " + row.name);
-    name.append(edit);
+  } else if (row.kind === "file" && !state.trash && row.text_candidate) {
+    const view = button(row.name, () => openTextViewer(row));
+    view.className = "folder";
+    view.setAttribute("aria-label", "View " + row.name);
+    name.append(view);
   } else if (kind) {
     const preview = button(row.name, () => openPreview(row,kind));
     preview.className = "file-preview";
@@ -185,6 +396,10 @@ function entry(row) {
       preview.prepend(thumbnail);
     }
     name.append(preview);
+  } else if (row.kind === "file" && !state.trash) {
+    const info = button(row.name, () => openTextViewer(row));
+    info.className = "folder";
+    name.append(info);
   } else name.textContent = row.kind === "folder" ? "Folder · " + row.name : row.name;
   if (extension) {
     const label = et("small", extension);

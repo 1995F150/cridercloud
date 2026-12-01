@@ -90,16 +90,48 @@
     <a id="preview-download" download>Download</a>
   </div>
 </dialog>
+<dialog id="text-viewer" aria-labelledby="text-title">
+  <div class="preview-heading">
+    <h2 id="text-title"></h2><form method="dialog"><button>Close</button></form>
+  </div>
+  <p id="text-meta" role="status"></p>
+  <div class="text-toolbar" id="text-tools">
+    <label>Find <input id="text-find" type="search" maxlength="128"></label>
+    <button id="text-find-next">Next match</button>
+    <button id="text-wrap" aria-pressed="false">Wrap</button>
+    <button id="text-smaller" aria-label="Decrease font size">A−</button>
+    <button id="text-larger" aria-label="Increase font size">A+</button>
+    <button id="text-theme" aria-pressed="false">Light theme</button>
+    <button id="text-full" aria-pressed="false">Full screen</button>
+    <button id="text-copy">Copy selection or page</button>
+    <button id="text-copy-all">Copy file</button>
+  </div>
+  <pre id="text-code" class="text-code" tabindex="0"></pre>
+  <div class="text-toolbar">
+    <button id="text-previous">Previous page</button>
+    <button id="text-next">Next page</button>
+    <button id="text-edit">Edit</button>
+    <a id="text-download" download>Download</a>
+  </div>
+  <p id="text-status" role="status"></p>
+</dialog>
 <dialog id="editor">
   <form id="editor-form">
     <h2 id="editor-title">Text editor</h2>
     <label for="editor-name">File name</label>
     <input id="editor-name" maxlength="255" required>
     <label for="editor-body">Contents</label>
+    <div class="text-toolbar">
+      <label>Find <input id="editor-find" maxlength="128"></label>
+      <label>Replace with <input id="editor-replacement" maxlength="256"></label>
+      <button type="button" id="editor-find-next">Find next</button>
+      <button type="button" id="editor-replace">Replace match</button>
+    </div>
     <textarea id="editor-body" rows="18" spellcheck="false"></textarea>
     <p id="editor-status" role="status"></p>
     <div class="dialog-actions">
       <button type="button" id="editor-close">Cancel</button>
+      <button type="button" id="editor-save-as">Save as</button>
       <button class="primary" id="editor-save">Save</button>
     </div>
   </form>

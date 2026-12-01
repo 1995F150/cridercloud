@@ -12,7 +12,7 @@ File lists show extensions and lazy-load image thumbnails for supported images u
 
 ## Browser editing
 
-Click an editable filename to open the plain-text editor, or choose **New text file**. The editor accepts UTF-8 text and common code formats up to 1 MiB. Each save keeps the older contents in a downloadable sibling named with a `.previous-` timestamp suffix. The older copy counts against the quota. To recover it, download it and upload it under a chosen filename. An editor opened before another save must reopen the current file before submitting changes.
+Click a text or source filename to open the paged viewer, then choose **Edit** when available. **New text file** starts a blank editor. The viewer renders uploaded markup as inert source, with line numbers, syntax coloring, wrap, themes, font size and search. Search examines up to eight pages per pass. Files over 1 MiB can be copied page by page or downloaded. UTF-8 files belonging to supported text types can be edited up to 1 MiB. UTF-16 with a byte-order mark is preview-only. Named sensitive files and unsupported binary files use the existing authenticated download route. Edit supports find/replace, indentation, native undo/redo, Save As and Ctrl/Cmd+S. Each save keeps the older contents in a downloadable sibling named with a `.previous-` timestamp suffix. The older copy counts against the quota. To recover it, download it and upload it under a chosen filename. An editor opened before another save must reopen the current file before submitting changes.
 
 ## Deployment and maintenance
 
